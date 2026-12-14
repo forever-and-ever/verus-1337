@@ -1,4 +1,5 @@
-//! Follow one non-Copy argument with a destructor, not a count of drops of its type.
+//! Follow one Drop argument or every direct acquisition of a selected guard type.
+//! Obligations belong to individual values, never to a count of drops of their type.
 //! An unknown consumer could forget it; only an actual drop discharges the obligation.
 //! Explore the product of rustc's CFG and this finite state to a fixed point. A poll
 //! returning Pending has two successors: poll again, or enter the *generated* drop shim.
@@ -15,7 +16,7 @@ use rustc_middle::mir::{
 use rustc_middle::ty::{CoroutineArgs, CoroutineArgsExt, TyCtxt, TyKind};
 use rustc_span::def_id::DefId;
 use rustc_span::sym;
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::str::FromStr;
 
 #[derive(Clone, Copy, Debug)]
@@ -26,9 +27,24 @@ enum Suspension {
 }
 
 #[derive(Clone, Debug)]
+pub(super) enum Source {
+    Argument(usize),
+    Acquired(String),
+}
+
+impl std::fmt::Display for Source {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Argument(n) => write!(f, "argument {n}"),
+            Self::Acquired(name) => write!(f, "acquired {name}"),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 pub(super) struct Request {
     pub path: String,
-    pub arg: usize,
+    pub source: Source,
     suspension: Suspension,
 }
 
@@ -36,18 +52,23 @@ impl FromStr for Request {
     type Err = &'static str;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let (path, rest) = s.split_once('@').ok_or("expected path@argument (numbered from 1)")?;
+        const USAGE: &str = "expected path@argument (numbered from 1) or path@+Type";
+        let (path, rest) = s.split_once('@').ok_or(USAGE)?;
         let (index, suspension) = match rest.split_once('=') {
             None => (rest, Suspension::Either),
             Some((n, "held")) => (n, Suspension::Held),
             Some((n, "released")) => (n, Suspension::Released),
             Some(_) => return Err("expected held or released"),
         };
-        let arg = index.parse().map_err(|_| "expected argument number")?;
-        if path.is_empty() || arg == 0 {
-            return Err("expected path@argument (numbered from 1)");
+        if path.is_empty() {
+            return Err(USAGE);
         }
-        Ok(Self { path: path.into(), arg, suspension })
+        let source = match index.strip_prefix('+') {
+            Some("") => return Err(USAGE),
+            Some(name) => Source::Acquired(name.into()),
+            None => Source::Argument(index.parse().ok().filter(|&n| n > 0).ok_or(USAGE)?),
+        };
+        Ok(Self { path: path.into(), source, suspension })
     }
 }
 
@@ -107,6 +128,7 @@ struct Code<'tcx> {
     body: &'tcx Body<'tcx>,
     slots: Slots<'tcx>,
     exposed: HashSet<Slot>,
+    acquisitions: HashMap<Location, Slot>,
 }
 
 impl<'tcx> Code<'tcx> {
@@ -122,7 +144,41 @@ impl<'tcx> Code<'tcx> {
             }
         })
         .visit_body(body);
-        Self { body, slots, exposed }
+        Self { body, slots, exposed, acquisitions: HashMap::new() }
+    }
+
+    // Match the declared type, including its module path. Count only direct
+    // constructors and successful calls returning that type, not moves or the
+    // fields of some larger return value. Classify once, outside the fixpoint.
+    fn watch(&mut self, tcx: TyCtxt<'tcx>, name: &str) -> Check {
+        let mut record = |at, dest: Place<'tcx>| -> Check {
+            let TyKind::Adt(adt, _) = dest.ty(&self.body.local_decls, tcx).ty.kind() else {
+                return Ok(());
+            };
+            if tcx.def_path_str(adt.did()) == name {
+                if tcx.adt_destructor(adt.did()).is_none() {
+                    return Err(format!("{name} has no Drop implementation"));
+                }
+                let slot = self.slots.get(dest).ok_or("acquisition into unsupported projection")?;
+                self.acquisitions.insert(at, slot);
+            }
+            Ok(())
+        };
+        for (block, data) in self.body.basic_blocks.iter_enumerated() {
+            for (statement_index, statement) in data.statements.iter().enumerate() {
+                if let StatementKind::Assign(assign) = &statement.kind
+                    && let (dest, Rvalue::Aggregate(..)) = &**assign
+                {
+                    record(Location { block, statement_index }, *dest)?;
+                }
+            }
+            if let TerminatorKind::Call { destination, target: Some(_), .. } =
+                &data.terminator().kind
+            {
+                record(Location { block, statement_index: data.statements.len() }, *destination)?;
+            }
+        }
+        Ok(())
     }
 
     fn scalar(&self, state: &State, operand: &Operand<'tcx>) -> Option<u128> {
@@ -135,14 +191,14 @@ impl<'tcx> Code<'tcx> {
     }
 
     fn owns(&self, state: &State, place: Place<'tcx>) -> bool {
-        state.owner.is_some() && self.slots.get(place) == state.owner
+        self.slots.get(place).is_some_and(|slot| state.owners.contains(&slot))
     }
 
     // Only simple moves and recognized destruction (handled before this check)
     // may consume or replace the value. In particular, reject &mut, an aggregate
     // that hides the owner, a closure capture, and arbitrary calls by value.
     fn ordinary_use(&self, state: &State, at: Location) -> Check {
-        if state.owner.is_none() {
+        if state.owners.is_empty() {
             return Ok(());
         }
         let mut result = Ok(());
@@ -179,7 +235,7 @@ impl<'tcx> Code<'tcx> {
             match &statement.kind {
                 StatementKind::StorageLive(local) | StatementKind::StorageDead(local) => {
                     let slot = Slot::Local(*local);
-                    if state.owner == Some(slot) {
+                    if state.owners.contains(&slot) {
                         return Err("owner storage reused before destruction".into());
                     }
                     state.known.remove(&slot);
@@ -187,16 +243,18 @@ impl<'tcx> Code<'tcx> {
                 StatementKind::Assign(assign) => {
                     let (dest, value) = &**assign;
                     if let Rvalue::Use(Operand::Move(source), _) = value
-                        && self.owns(state, *source)
+                        && let Some(from) = self.slots.get(*source)
+                        && state.owners.remove(&from)
                     {
-                        let slot = self.slots.get(*dest).ok_or("move to unsupported projection")?;
-                        if slot == Slot::Local(RETURN_PLACE) {
-                            return Err("returned the owner instead of dropping it".into());
-                        }
-                        state.owner = Some(slot);
+                        state.claim(
+                            self.slots.get(*dest).ok_or("move to unsupported projection")?,
+                        )?;
                         continue;
                     }
                     self.ordinary_use(state, at)?;
+                    if let Some(&slot) = self.acquisitions.get(&at) {
+                        state.claim(slot)?;
+                    }
                     if let Some(slot) = self.slots.get(*dest) {
                         let known = match value {
                             Rvalue::Use(op, _) => self.scalar(state, op),
@@ -237,6 +295,11 @@ impl<'tcx> Code<'tcx> {
                 {
                     state.variant = variant_index.index();
                 }
+                StatementKind::SetDiscriminant { place, .. }
+                    if state.phase == Phase::Poll && place.as_local() == Some(RETURN_PLACE) =>
+                {
+                    state.pending = None;
+                }
                 StatementKind::Intrinsic(..) => return Err("unsupported MIR intrinsic".into()),
                 _ => self.ordinary_use(state, at)?,
             }
@@ -256,9 +319,21 @@ enum Phase {
 struct State {
     phase: Phase,
     variant: usize,
-    owner: Option<Slot>,
+    owners: BTreeSet<Slot>,
     known: BTreeMap<Slot, u128>,
     pending: Option<bool>,
+}
+
+impl State {
+    fn claim(&mut self, slot: Slot) -> Check {
+        if slot == Slot::Local(RETURN_PLACE) {
+            return Err("returned the owner instead of dropping it".into());
+        }
+        if !self.owners.insert(slot) {
+            return Err(format!("overwrote live owner at {slot:?}"));
+        }
+        Ok(())
+    }
 }
 
 struct Machine<'tcx> {
@@ -270,6 +345,7 @@ struct Machine<'tcx> {
     seen: HashSet<(BasicBlock, State)>,
     suspended: bool,
     discharged: bool,
+    completed: bool,
 }
 
 impl<'tcx> Machine<'tcx> {
@@ -288,15 +364,16 @@ impl<'tcx> Machine<'tcx> {
             seen: HashSet::new(),
             suspended: false,
             discharged: false,
+            completed: false,
         }
     }
 
-    fn run(mut self, owner: Slot) -> Check {
+    fn run(mut self, owner: Option<Slot>) -> Check {
         let asynchronous = self.cancel.is_some();
         let initial = State {
             phase: if asynchronous { Phase::Poll } else { Phase::Run },
             variant: CoroutineArgs::UNRESUMED,
-            owner: Some(owner),
+            owners: owner.into_iter().collect(),
             known: BTreeMap::new(),
             pending: None,
         };
@@ -316,6 +393,9 @@ impl<'tcx> Machine<'tcx> {
         if !self.discharged {
             return Err("no reachable destruction".into());
         }
+        if !self.completed {
+            return Err("no reachable exit".into());
+        }
         if !matches!(self.suspension, Suspension::Either) && !self.suspended {
             return Err("no reachable suspension to check".into());
         }
@@ -329,10 +409,10 @@ impl<'tcx> Machine<'tcx> {
     }
 
     fn exit(&mut self, state: &State, why: &str) -> Check {
-        if let Some(owner) = state.owner {
+        if let Some(owner) = state.owners.first() {
             return Err(format!("still owns {owner:?} at {why}"));
         }
-        self.discharged = true;
+        self.completed = true;
         Ok(())
     }
 
@@ -361,12 +441,16 @@ impl<'tcx> Machine<'tcx> {
             Slot::Local(_) => false,
             Slot::Saved(id) => saved.iter().any(|i| i.index() == id),
         };
-        if state.owner.is_some_and(|slot| !persists(slot)) {
+        if state.owners.iter().any(|&slot| !persists(slot)) {
             return Err("owner not stored in the suspended frame".into());
         }
-        match (self.suspension, state.owner) {
-            (Suspension::Held, None) => return Err("dropped before suspension".into()),
-            (Suspension::Released, Some(_)) => return Err("still held at suspension".into()),
+        match self.suspension {
+            Suspension::Held if state.owners.is_empty() => {
+                return Err("dropped before suspension".into());
+            }
+            Suspension::Released if !state.owners.is_empty() => {
+                return Err("still held at suspension".into());
+            }
             _ => {}
         }
         // No poll-stack local, including a drop flag, survives across a suspension.
@@ -385,18 +469,23 @@ impl<'tcx> Machine<'tcx> {
         let data = &code.body.basic_blocks[block];
         let at = Location { block, statement_index: data.statements.len() };
         let term = &data.terminator().kind;
-        let release = match term {
-            TerminatorKind::Drop { place, .. } => code.owns(&state, *place),
-            TerminatorKind::Call { func, args, .. } => {
-                func.const_fn_def()
+        let dropped = match term {
+            TerminatorKind::Drop { place, .. } => Some(*place),
+            TerminatorKind::Call { func, args, .. }
+                if func
+                    .const_fn_def()
                     .is_some_and(|(id, _)| self.tcx.is_diagnostic_item(sym::mem_drop, id))
-                    && matches!(&args[..], [arg] if arg.node.place().is_some_and(|p| code.owns(&state, p)))
+                    && args.len() == 1 =>
+            {
+                args[0].node.place()
             }
-            _ => false,
+            _ => None,
         };
-        if release {
+        if let Some(slot) = dropped.and_then(|p| code.slots.get(p))
+            && state.owners.remove(&slot)
+        {
             // Count entry to the destructor even if the destructor itself panics.
-            state.owner = None;
+            self.discharged = true;
         } else {
             code.ordinary_use(&state, at)?;
         }
@@ -416,7 +505,15 @@ impl<'tcx> Machine<'tcx> {
                     state.known.remove(&slot);
                 }
                 if let Some(bb) = target {
-                    self.enqueue(*bb, state.clone());
+                    // An unwinding constructor has not returned a guard.
+                    let mut success = state.clone();
+                    if destination.as_local() == Some(RETURN_PLACE) {
+                        success.pending = None;
+                    }
+                    if let Some(&slot) = code.acquisitions.get(&at) {
+                        success.claim(slot)?;
+                    }
+                    self.enqueue(*bb, success);
                 }
                 return self.unwind(*unwind, state);
             }
@@ -438,8 +535,8 @@ impl<'tcx> Machine<'tcx> {
 fn coroutine<'tcx>(
     tcx: TyCtxt<'tcx>,
     factory: &Body<'tcx>,
-    arg: Local,
-) -> Check<(Code<'tcx>, Code<'tcx>, Slot)> {
+    arg: Option<Local>,
+) -> Check<(Code<'tcx>, Code<'tcx>, Option<Slot>)> {
     // Cross the factory / poll ABI only when rustc moves the selected argument
     // straight into the returned frame. Do not infer capture order from source.
     let entry = &factory.basic_blocks[START_BLOCK];
@@ -450,10 +547,15 @@ fn coroutine<'tcx>(
         if dest.as_local() != Some(RETURN_PLACE) {
             return None;
         }
-        let i = fields
-            .iter()
-            .position(|op| matches!(op, Operand::Move(p) if p.as_local() == Some(arg)))?;
-        Some((*id, Slot::Capture(i)))
+        let owner = if let Some(arg) = arg {
+            let i = fields
+                .iter()
+                .position(|op| matches!(op, Operand::Move(p) if p.as_local() == Some(arg)))?;
+            Some(Slot::Capture(i))
+        } else {
+            None
+        };
+        Some((*id, owner))
     });
     let Some((id, owner)) = captures.next() else {
         return Err("argument not captured by the async body".into());
@@ -488,21 +590,33 @@ fn coroutine<'tcx>(
 
 pub(super) fn check<'tcx>(tcx: TyCtxt<'tcx>, id: DefId, request: &Request) -> Check {
     let body = tcx.optimized_mir(id);
-    if request.arg > body.arg_count {
-        return Err("argument out of range".into());
-    }
-    let arg = Local::from_usize(request.arg);
-    let TyKind::Adt(adt, _) = body.local_decls[arg].ty.kind() else {
-        return Err("expected an owned argument with a Drop implementation".into());
+    let arg = match request.source {
+        Source::Argument(n) => {
+            if n > body.arg_count {
+                return Err("argument out of range".into());
+            }
+            let arg = Local::from_usize(n);
+            let TyKind::Adt(adt, _) = body.local_decls[arg].ty.kind() else {
+                return Err("expected an owned argument with a Drop implementation".into());
+            };
+            if tcx.adt_destructor(adt.did()).is_none() {
+                return Err("argument has no Drop implementation".into());
+            }
+            Some(arg)
+        }
+        Source::Acquired(_) => None,
     };
-    if tcx.adt_destructor(adt.did()).is_none() {
-        return Err("argument has no Drop implementation".into());
-    }
-    let (code, cancel, owner) = if tcx.asyncness(id).is_async() {
+    let (mut code, mut cancel, owner) = if tcx.asyncness(id).is_async() {
         let (code, drop, owner) = coroutine(tcx, body, arg)?;
         (code, Some(drop), owner)
     } else {
-        (Code::new(body, None), None, Slot::Local(arg))
+        (Code::new(body, None), None, arg.map(Slot::Local))
     };
+    if let Source::Acquired(name) = &request.source {
+        code.watch(tcx, name)?;
+        if let Some(drop) = &mut cancel {
+            drop.watch(tcx, name)?;
+        }
+    }
     Machine::new(tcx, code, cancel, request.suspension).run(owner)
 }

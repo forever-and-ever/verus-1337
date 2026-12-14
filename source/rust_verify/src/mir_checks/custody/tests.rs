@@ -28,7 +28,7 @@ impl rustc_driver::Callbacks for MutationTest {
     fn after_analysis<'tcx>(&mut self, _: &Compiler, tcx: TyCtxt<'tcx>) -> Compilation {
         let factory = tcx.optimized_mir(super::super::resolve(tcx, "run"));
         let check = |fault: Option<Phase>| {
-            let (mut poll, mut drop, owner) = coroutine(tcx, factory, Local::from_usize(1))?;
+            let (mut poll, mut drop, owner) = coroutine(tcx, factory, Some(Local::from_usize(1)))?;
             if let Some(phase) = fault {
                 let code = if phase == Phase::Cancel { &mut drop } else { &mut poll };
                 let body = tcx.arena.alloc(code.body.clone());

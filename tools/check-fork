@@ -19,12 +19,15 @@ reject() {
 
 file="$here/custody.rs"
 "$verus" --no-cheating --compile "$file" -o "$scratch/custody" \
-    --check-plain --check-custody scoped@1 --check-custody double@1=held --check-custody unlock@1=released
+    --check-plain --check-custody scoped@1 --check-custody double@1=held --check-custody unlock@1=released \
+    --check-custody nested@+Permit=held --check-custody repeated@+Permit
 "$scratch/custody"
 reject 'still held at suspension' "$file" --check-custody double@1=released
 reject 'dropped before suspension' "$file" --check-custody unlock@1=held
 reject 'untracked transfer' "$file" --check-custody leak@1
 reject 'untracked transfer' "$file" --check-custody replace@1
+reject 'untracked transfer' "$file" --check-custody leak_inner@+Permit
+reject 'no reachable destruction' "$file" --check-custody nested@+Unknown
 
 file="$here/translation.rs"
 "$verus" --no-cheating --compile "$file" -o "$scratch/translation" \

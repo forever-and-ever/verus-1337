@@ -14,8 +14,8 @@ use rustc_span::def_id::DefId;
 
 #[derive(clap::Args, Clone, Debug, Default)]
 pub struct Checks {
-    /// Check one Drop argument on every exit, including cancellation. Repeat for more arguments.
-    #[arg(long, value_name = "PATH@ARG[=held|released]")]
+    /// Check one Drop argument or direct acquisitions of a guard type on every exit. Repeatable.
+    #[arg(long, value_name = "PATH@{ARG|+TYPE}[=held|released]")]
     check_custody: Vec<custody::Request>,
 
     /// Also check the root crate with Rust's ordinary macro erasure, before compiling.
@@ -88,10 +88,7 @@ impl<'a> Session<'a> {
             if let Err(reason) = custody::check(tcx, id, request) {
                 tcx.dcx().span_fatal(
                     tcx.def_span(id),
-                    format!(
-                        "{pass} custody of {} argument {}: {reason}",
-                        request.path, request.arg
-                    ),
+                    format!("{pass} custody of {} {}: {reason}", request.path, request.source),
                 );
             }
         }

@@ -41,6 +41,29 @@ async fn double<F: Future<Output = ()>>(permit: Permit<'_>, n: u8, a: F, b: F) -
     n as u16 * 2
 }
 
+#[inline(never)]
+fn acquire(drops: &mut u8) -> Permit<'_> {
+    Permit { drops }
+}
+
+async fn nested<F: Future<Output = ()>>(outer: &mut u8, inner: &mut u8, a: F, b: F) {
+    let one = Permit { drops: outer };
+    a.await ;
+    let _two = acquire(inner);
+    let _moved = one;
+    b.await ;
+}
+
+fn repeated(drops: &mut u8, n: u8) {
+    let mut i = 0u8;
+    while i < n
+        decreases n - i,
+    {
+        let _guard = acquire(drops);
+        i += 1;
+    }
+}
+
 async fn unlock<F: Future<Output = ()>>(permit: Permit<'_>, wait: F) {
     {
         let _guard = permit;
@@ -90,7 +113,33 @@ fn drive(n: u8, polls: usize, fail_at: usize) {
     }
 }
 
+fn drive_nested(polls: usize, fail_at: usize) {
+    let (mut outer, mut inner) = (0, 0);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut task = std::pin::pin!(nested(
+            &mut outer,
+            &mut inner,
+            pause(fail_at == 1),
+            pause(fail_at == 2)
+        ));
+        let mut cx = Context::from_waker(Waker::noop());
+        for _ in 0..polls {
+            if task.as_mut().poll(&mut cx).is_ready() {
+                break;
+            }
+        }
+    }));
+    assert_eq!(result.is_err(), fail_at != 0);
+    assert_eq!(outer, u8::from(polls != 0));
+    assert_eq!(inner, u8::from(polls >= 3 && fail_at != 1));
+}
+
 fn main() {
+    for n in 0..=u8::MAX {
+        let mut drops = 0;
+        repeated(&mut drops, n);
+        assert_eq!(drops, n);
+    }
     for early in [false, true] {
         let mut drops = 0;
         scoped(Permit { drops: &mut drops }, early);
@@ -99,9 +148,11 @@ fn main() {
     drive(0, 1, 0);
     for polls in 0..=5 {
         drive(255, polls, 0);
+        drive_nested(polls, 0);
     }
     for fail_at in 1..=2 {
         drive(3, 5, fail_at);
+        drive_nested(5, fail_at);
     }
     let mut drops = 0;
     let waiter = unlock(Permit { drops: &mut drops }, pause(false));
@@ -114,6 +165,12 @@ fn main() {
 fn leak(permit: Permit<'_>, decoy: Permit<'_>) {
     drop(decoy);
     std::mem::forget(permit);
+}
+
+#[cfg(negative)]
+fn leak_inner(a: &mut u8, b: &mut u8) {
+    let _outer = Permit { drops: a };
+    std::mem::forget(acquire(b));
 }
 
 #[cfg(negative)]
