@@ -40,3 +40,8 @@ file="$here/borrows.rs"
 "$verus" --no-cheating --compile "$file" -o "$scratch/borrows"
 "$scratch/borrows"
 reject 'assertion failed' "$file"
+
+file="$here/iterators.rs"
+"$verus" --no-cheating --compile "$file" -o "$scratch/iterators"
+"$scratch/iterators"
+reject 'assertion failed' "$file"

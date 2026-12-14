@@ -1,3 +1,6 @@
+mod adapters;
+pub use adapters::*;
+
 use super::super::prelude::*;
 use super::super::seq::{
     group_seq_lemmas, lemma_seq_empty, lemma_seq_subrange_index, lemma_seq_subrange_len,
@@ -201,6 +204,28 @@ pub trait ExIterator {
                 }
             };
 
+    #[verifier::impls_cannot_extend_spec]
+    fn chain<U>(self, other: U) -> (r: core::iter::Chain<Self, U::IntoIter>)
+        where Self: Sized, U: IntoIterator<Item = Self::Item>,
+        ensures
+            self.obeys_prophetic_iter_laws() ==> chain_post(self, other, r),
+    ;
+
+    #[verifier::impls_cannot_extend_spec]
+    fn cloned<'a, T>(self) -> (r: core::iter::Cloned<Self>)
+        where T: Clone + 'a, Self: Sized + Iterator<Item = &'a T>,
+        ensures
+            self.obeys_prophetic_iter_laws() ==> {
+                &&& IteratorSpec::obeys_prophetic_iter_laws(&r)
+                &&& IteratorSpec::remaining(&r).len() == self.remaining().len()
+                &&& IteratorSpec::produces(&r).len() == IteratorSpec::remaining(&r).len()
+                &&& forall |k| #![trigger IteratorSpec::remaining(&r)[k]] #![trigger IteratorSpec::produces(&r)[k]]
+                    0 <= k < IteratorSpec::remaining(&r).len() && IteratorSpec::produces(&r)[k] ==>
+                        self.produces()[k] && cloned(*IteratorSpec::remaining(&self)[k], IteratorSpec::remaining(&r)[k])
+                &&& IteratorSpec::decrease(&r).is_some() == self.decrease().is_some()
+            },
+    ;
+
     fn collect<B>(self) -> (collection: B)
         where
             B: FromIterator<Self::Item>,
@@ -208,6 +233,18 @@ pub trait ExIterator {
         ensures
             self.obeys_prophetic_iter_laws() ==>
                 FromIteratorSpec::from_iter_ensures(self.remaining(), self.produces(), collection),
+    ;
+
+    #[verifier::impls_cannot_extend_spec]
+    fn copied<'a, T>(self) -> (r: core::iter::Copied<Self>)
+        where T: Copy + 'a, Self: Sized + Iterator<Item = &'a T>,
+        ensures
+            self.obeys_prophetic_iter_laws() ==> {
+                &&& IteratorSpec::obeys_prophetic_iter_laws(&r)
+                &&& IteratorSpec::remaining(&r) == IteratorSpec::remaining(&self).unref()
+                &&& IteratorSpec::produces(&r) == self.produces()
+                &&& IteratorSpec::decrease(&r).is_some() == self.decrease().is_some()
+            },
     ;
 
     fn enumerate(self) -> (r: Enumerate<Self>)
@@ -235,6 +272,17 @@ pub trait ExIterator {
             !self.obeys_prophetic_iter_laws() ==> forall |x: &Self::Item| #[trigger] predicate.requires((x, )),
         ensures
             self.obeys_prophetic_iter_laws() ==> filter_post(self, predicate, r),
+    ;
+
+    fn filter_map<B, F>(self, f: F) -> (r: core::iter::FilterMap<Self, F>)
+        where Self: Sized, F: FnMut(Self::Item) -> Option<B>,
+        requires
+            self.decrease().is_some(),
+            self.obeys_prophetic_iter_laws() ==> forall|k| 0 <= k < self.remaining().len()
+                && self.produces()[k] ==> f.requires((#[trigger] self.remaining()[k],)),
+            !self.obeys_prophetic_iter_laws() ==> forall|x: Self::Item| #[trigger] f.requires((x,)),
+        ensures
+            self.obeys_prophetic_iter_laws() ==> filter_map_post::<Self::Item, B, _, _>(self, f, r),
     ;
 
     fn find<P>(&mut self, predicate: P) -> (r: Option<Self::Item>)
@@ -1129,6 +1177,7 @@ pub broadcast axiom fn rev_postcondition<I: DoubleEndedIteratorSpec>(i: I, r: Re
     requires
         #[trigger] rev_post(i, r),
     ensures
+        IteratorSpec::obeys_prophetic_iter_laws(&r),
         IteratorSpec::remaining(&r) == IteratorSpec::remaining(&i).reverse(),
         IteratorSpec::produces(&r) == i.produces().reverse(),
         IteratorSpec::decrease(&r) is Some == i.decrease() is Some,
@@ -1518,6 +1567,9 @@ pub trait ExIterStep: Clone + PartialOrd + Sized {
  ********************************************************************************/
 
 pub broadcast group group_iter_axioms {
+    chain_postcondition,
+    filter_map_postcondition,
+    lemma_filter_map_bound,
     enumerate_postcondition,
     rev_postcondition,
     zip_postcondition,

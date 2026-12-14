@@ -132,14 +132,17 @@ pub assume_specification<T>[ <[T]>::is_empty ](slice: &[T]) -> (b: bool)
 ;
 
 #[cfg(feature = "alloc")]
-#[verifier::external_body]
 pub exec fn slice_to_vec<T: Copy>(slice: &[T]) -> (out: alloc::vec::Vec<T>)
     ensures
         out@ == slice@,
 {
     // Not `slice.to_vec()`: since Rust 1.93, `to_vec` copies bitwise only for `TrivialClone`
     // types and calls `Clone::clone` for a `Copy` type with a hand-written `Clone`.
-    slice.iter().copied().collect()
+    broadcast use group_seq_lemmas;
+
+    let out: alloc::vec::Vec<T> = slice.iter().copied().collect();
+    assert(out@ =~= slice@);
+    out
 }
 
 #[verifier::external_body]
