@@ -27,8 +27,15 @@ fn run_compiler<'a, 'b>(
         syntax_macro,
         erase_ghost,
     );
+    run_driver(&rustc_args, verifier)
+}
+
+pub(crate) fn run_driver(
+    rustc_args: &[String],
+    callbacks: &mut (dyn rustc_driver::Callbacks + Send),
+) -> Result<(), ()> {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-        rustc_driver::run_compiler(&rustc_args, verifier)
+        rustc_driver::run_compiler(rustc_args, callbacks)
     }));
     result.map_err(|_| ())
 }
@@ -190,6 +197,9 @@ pub(crate) fn run_with_erase_macro_compile(
     vstd: Vstd,
     pending: Option<crate::mir_checks::Session<'_>>,
 ) -> Result<Option<std::path::PathBuf>, ()> {
+    if let Some(session) = &pending {
+        session.preflight(&rustc_args)?;
+    }
     let mut callbacks = CompilerCallbacksEraseMacro {
         pending,
         do_compile,

@@ -332,7 +332,12 @@ pub(crate) fn smt_check_assertion<'ctx>(
             }
 
             match reason.expect("expected :reason-unknown") {
-                SmtReasonUnknown::Canceled | SmtReasonUnknown::Unknown => {
+                SmtReasonUnknown::Incomplete if !context.require_decision => {
+                    ResultDetermination::Undetermined(false)
+                }
+                SmtReasonUnknown::Canceled
+                | SmtReasonUnknown::Unknown
+                | SmtReasonUnknown::Incomplete => {
                     context.state = ContextState::Canceled;
                     // Notify observer of timeout/cancellation
                     if let Some(obs) = &context.query_result_observer {
@@ -344,7 +349,6 @@ pub(crate) fn smt_check_assertion<'ctx>(
                     }
                     ResultDetermination::Determined(ValidityResult::Canceled)
                 }
-                SmtReasonUnknown::Incomplete => ResultDetermination::Undetermined(false),
             }
         }
     };

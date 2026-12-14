@@ -3,7 +3,7 @@
 //! loop unrolling. The success edge of a Rust assert is taken only after
 //! proving its predicate, so unwinding cannot mask an inequivalent result.
 
-use super::{Check, Model, RESULT, Scalar, assertion, assign, block, branch, input, var};
+use super::{Check, Input, Model, RESULT, Scalar, assertion, assign, block, branch, input, var};
 use air::ast::{BinaryOp as Bin, Decl, Expr, ExprX, Ident, Stmt, UnaryOp as Un};
 use air::ast_util::{
     ident_var, mk_and, mk_bit_vec, mk_const_bool, mk_eq, mk_false, mk_implies, mk_ite, mk_not,
@@ -13,9 +13,20 @@ use rustc_middle::mir::{
     BasicBlock, BinOp, Body, CastKind, Local, Operand, Place, PlaceElem, RETURN_PLACE, Rvalue,
     START_BLOCK, StatementKind, TerminatorKind, UnOp, traversal,
 };
+use rustc_middle::ty::consts::ConstExt;
 use rustc_middle::ty::{Ty, TyCtxt, TyKind};
 use std::collections::HashSet;
 use std::sync::Arc;
+
+impl Input {
+    fn rust<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Check<Self> {
+        if let TyKind::Array(element, count) = ty.kind() {
+            let len = count.try_to_target_usize(tcx).ok_or("expected a fixed array length")?;
+            return Ok(Self::Array { element: Scalar::rust(tcx, *element)?, len });
+        }
+        Ok(Self::Scalar(Scalar::rust(tcx, ty)?))
+    }
+}
 
 impl Scalar {
     fn rust(tcx: TyCtxt<'_>, ty: Ty<'_>) -> Check<Self> {
@@ -94,6 +105,7 @@ fn place(p: Place<'_>) -> Check<Ident> {
 struct Encoder<'tcx> {
     tcx: TyCtxt<'tcx>,
     body: &'tcx Body<'tcx>,
+    bounds: Vec<Stmt>,
 }
 
 impl<'tcx> Encoder<'tcx> {
@@ -101,9 +113,41 @@ impl<'tcx> Encoder<'tcx> {
         Scalar::rust(self.tcx, op.ty(&self.body.local_decls, self.tcx))
     }
 
-    fn operand(&self, op: &Operand<'tcx>) -> Check<Expr> {
+    fn array_read(&mut self, p: Place<'tcx>, len: u64) -> Check<Expr> {
+        let arg = p.local.index();
+        if !(1..=self.body.arg_count).contains(&arg) {
+            return Err("only direct array inputs are supported".into());
+        }
+        let width = self.tcx.data_layout.pointer_size().bits() as u32;
+        let index = match p.projection.as_slice() {
+            [PlaceElem::Index(index)] => {
+                let i = ident_var(&local(*index));
+                self.bounds.push(assertion(
+                    "out-of-bounds MIR array access",
+                    binary(Bin::BitULt, &i, &mk_bit_vec(len as u128, width)),
+                ));
+                i
+            }
+            [PlaceElem::ConstantIndex { offset, from_end, .. }] => {
+                let i = if *from_end { len.checked_sub(*offset) } else { Some(*offset) };
+                let i = i.filter(|i| *i < len).ok_or("invalid constant MIR index")?;
+                mk_bit_vec(i as u128, width)
+            }
+            _ => return Err("unsupported MIR array operation".into()),
+        };
+        Ok(air::ast_util::ident_apply(&input(arg - 1), &vec![index]))
+    }
+
+    fn operand(&mut self, op: &Operand<'tcx>) -> Check<Expr> {
         match op {
-            Operand::Copy(p) | Operand::Move(p) => Ok(ident_var(&place(*p)?)),
+            Operand::Copy(p) | Operand::Move(p) => {
+                let ty = self.body.local_decls[p.local].ty;
+                if let TyKind::Array(_, count) = ty.kind() {
+                    let len = count.try_to_target_usize(self.tcx).ok_or("unknown array length")?;
+                    return self.array_read(*p, len);
+                }
+                Ok(ident_var(&place(*p)?))
+            }
             Operand::Constant(c) => {
                 let bits = c
                     .const_
@@ -115,7 +159,7 @@ impl<'tcx> Encoder<'tcx> {
         }
     }
 
-    fn binary(&self, op: BinOp, lhs: &Operand<'tcx>, rhs: &Operand<'tcx>) -> Check<Expr> {
+    fn binary(&mut self, op: BinOp, lhs: &Operand<'tcx>, rhs: &Operand<'tcx>) -> Check<Expr> {
         let x = self.operand(lhs)?;
         let y = self.operand(rhs)?;
         let typ = self.typ(lhs)?;
@@ -202,7 +246,7 @@ impl<'tcx> Encoder<'tcx> {
         Ok(binary(air, &x, &y))
     }
 
-    fn assignment(&self, dest: Place<'tcx>, value: &Rvalue<'tcx>) -> Check<Stmt> {
+    fn assignment(&mut self, dest: Place<'tcx>, value: &Rvalue<'tcx>) -> Check<Stmt> {
         let expr = match value {
             Rvalue::Use(op, _) => self.operand(op)?,
             Rvalue::Cast(CastKind::IntToInt, op, ty) => {
@@ -248,7 +292,7 @@ impl<'tcx> Encoder<'tcx> {
     }
 
     fn terminator(
-        &self,
+        &mut self,
         term: &TerminatorKind<'tcx>,
         work: &mut HashSet<BasicBlock>,
     ) -> Check<Stmt> {
@@ -298,7 +342,7 @@ pub(super) fn encode<'tcx>(
     model: &Model,
     decls: &mut Vec<Decl>,
 ) -> Check<Stmt> {
-    let encoder = Encoder { tcx, body };
+    let mut encoder = Encoder { tcx, body, bounds: Vec::new() };
     let mut program = vec![];
     if body.arg_count != model.inputs.len() || Scalar::rust(tcx, body.return_ty())? != model.output
     {
@@ -306,6 +350,7 @@ pub(super) fn encode<'tcx>(
     }
     for (id, decl) in body.local_decls.iter_enumerated() {
         match decl.ty.kind() {
+            TyKind::Array(..) if (1..=body.arg_count).contains(&id.index()) => {}
             TyKind::Tuple(fields) if fields.len() == 2 && fields[1].is_bool() => {
                 for (i, ty) in fields.iter().enumerate() {
                     decls.push(var(field(id, i), Scalar::rust(tcx, ty)?));
@@ -315,10 +360,12 @@ pub(super) fn encode<'tcx>(
         }
     }
     for (n, arg) in body.args_iter().enumerate() {
-        if Scalar::rust(tcx, body.local_decls[arg].ty)? != model.inputs[n] {
+        if Input::rust(tcx, body.local_decls[arg].ty)? != model.inputs[n] {
             return Err(format!("type of argument {} changed after erasure", n + 1));
         }
-        program.push(assign(local(arg), ident_var(&input(n))));
+        if matches!(model.inputs[n], Input::Scalar(_)) {
+            program.push(assign(local(arg), ident_var(&input(n))));
+        }
     }
     for id in body.basic_blocks.indices() {
         decls.push(var(reached(id), Scalar::Bool));
@@ -332,7 +379,14 @@ pub(super) fn encode<'tcx>(
         let mut items = vec![];
         for stmt in &data.statements {
             match &stmt.kind {
-                StatementKind::Assign(pair) => items.push(encoder.assignment(pair.0, &pair.1)?),
+                StatementKind::Assign(pair) => {
+                    if matches!(body.local_decls[pair.0.local].ty.kind(), TyKind::Array(..)) {
+                        return Err("array mutation in executable MIR".into());
+                    }
+                    let assign = encoder.assignment(pair.0, &pair.1)?;
+                    items.append(&mut encoder.bounds);
+                    items.push(assign);
+                }
                 StatementKind::StorageLive(_)
                 | StatementKind::StorageDead(_)
                 | StatementKind::Nop
@@ -340,7 +394,9 @@ pub(super) fn encode<'tcx>(
                 _ => return Err("unsupported MIR statement".into()),
             }
         }
-        items.push(encoder.terminator(&data.terminator().kind, &mut work)?);
+        let term = encoder.terminator(&data.terminator().kind, &mut work)?;
+        items.append(&mut encoder.bounds);
+        items.push(term);
         program.push(branch(ident_var(&reached(id)), block(items), block(vec![])));
     }
     if !work.is_empty() {

@@ -41,6 +41,15 @@ fn remainder(x: i8, y: i8) -> i8
     x % y
 }
 
+fn select(bytes: [u8; 32], index: usize) -> (out: u8)
+    requires
+        index < 32,
+    ensures
+        out == bytes[index as int],
+{
+    bytes[index]
+}
+
 fn selected(mask: u64, index: u8) -> bool
     requires
         index < 64,
@@ -63,6 +72,10 @@ fn main() {
         for i in 0..8 {
             assert_eq!(scaled(a as i8, i), 3 * i16::from(a as i8).div_euclid(1 << i));
         }
+    }
+    let table = core::array::from_fn(|n| 255 - n as u8);
+    for (i, &x) in table.iter().enumerate() {
+        assert_eq!(select(table, i), x);
     }
     for i in 0..64 {
         for j in 0..64 {
@@ -95,6 +108,21 @@ fn panic_only(x: u8) -> (r: u8)
         x
     } else {
         (x + 1) - 1
+    }
+}
+
+// Even the stub-preserving executable agrees here. Only the plain
+// client reads a different element. No tests on a constant array suffice.
+fn plain_drift(a: [u8; 32], i: usize) -> (r: u8)
+    requires
+        i < 32,
+    ensures
+        r == a[i as int],
+{
+    if cfg!(verus_keep_ghost) || i != 17 {
+        a[i]
+    } else {
+        a[1]
     }
 }
 

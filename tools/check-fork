@@ -19,7 +19,7 @@ reject() {
 
 file="$here/custody.rs"
 "$verus" --no-cheating --compile "$file" -o "$scratch/custody" \
-    --check-custody scoped@1 --check-custody double@1=held --check-custody unlock@1=released
+    --check-plain --check-custody scoped@1 --check-custody double@1=held --check-custody unlock@1=released
 "$scratch/custody"
 reject 'still held at suspension' "$file" --check-custody double@1=released
 reject 'dropped before suspension' "$file" --check-custody unlock@1=held
@@ -28,11 +28,14 @@ reject 'untracked transfer' "$file" --check-custody replace@1
 
 file="$here/translation.rs"
 "$verus" --no-cheating --compile "$file" -o "$scratch/translation" \
-    --check-translation distance --check-translation scaled \
+    --check-plain --check-translation select --check-translation distance --check-translation scaled \
     --check-translation remainder --check-translation selected
 "$scratch/translation"
 reject 'return different values' "$file" --check-translation drift
 reject 'MIR can panic' "$file" --check-translation panic_only
+# This fault is intentionally invisible to the ordinary stub-preserving pass.
+"$verus" --no-cheating --cfg negative "$file" --check-translation plain_drift
+reject 'return different values' "$file" --check-plain --check-translation plain_drift
 reject 'empty input domain' "$file" --check-translation vacuous
 reject 'expected machine integer or bool' "$file" --check-translation pointer
 

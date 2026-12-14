@@ -130,12 +130,11 @@ pub struct MachineEncoder(State);
 
 impl MachineEncoder {
     pub fn new(word_bits: u32) -> Self {
-        Self(State {
-            arch: ArchWordBits::Exactly(word_bits),
-            decls: vec![],
-            scope_map: ScopeMap::new(),
-            id_idx: 0,
-        })
+        Self(State::new(ArchWordBits::Exactly(word_bits), 0))
+    }
+
+    pub fn bind_array(&mut self, id: VarIdent, input: Ident) {
+        self.0.input_arrays.insert(id, input);
     }
 
     pub fn variables(&self) -> &[(Ident, air::ast::Typ)] {
@@ -184,6 +183,11 @@ fn machine_term(exp: &Exp) -> bool {
             x,
             y,
         ) => machine_term(x) && machine_term(y),
+        ExpX::Binary(BinaryOp::Index(crate::ast::ArrayKind::Array), base, key) => {
+            matches!(base.x, ExpX::Var(_)) && machine_term(key)
+        }
+        ExpX::Bind(bind, result) => matches!(&bind.x, BndX::Let(values)
+            if values.iter().all(|v| machine_term(&v.a)) && machine_term(result)),
         ExpX::If(c, t, f) => machine_term(c) && machine_term(t) && machine_term(f),
         _ => false,
     }
@@ -197,8 +201,7 @@ fn bv_maybe_split(ctx: &Ctx, id_idx: &mut u64, exp: &Exp) -> Result<Vec<BvSpecia
     // is arch-dependent. After bv_exp_to_expr, we check to see if that happens, and if so,
     // we perform the second run.
 
-    let mut state =
-        State { arch: ctx.global.arch, decls: vec![], scope_map: ScopeMap::new(), id_idx: *id_idx };
+    let mut state = State::new(ctx.global.arch, *id_idx);
     let BvExpr { expr: expr1, bv_typ } = bv_exp_to_expr(ctx, &mut state, exp)?;
     bv_typ.expect_bool(&exp.span)?;
     *id_idx = state.id_idx;
@@ -213,12 +216,7 @@ fn bv_maybe_split(ctx: &Ctx, id_idx: &mut u64, exp: &Exp) -> Result<Vec<BvSpecia
         assert!(ctx.global.arch == ArchWordBits::Either32Or64);
         assert!(state.arch == ArchWordBits::Exactly(32));
 
-        let mut state = State {
-            arch: ArchWordBits::Exactly(64),
-            decls: vec![],
-            scope_map: ScopeMap::new(),
-            id_idx: *id_idx,
-        };
+        let mut state = State::new(ArchWordBits::Exactly(64), *id_idx);
         let BvExpr { expr: expr2, bv_typ } = bv_exp_to_expr(ctx, &mut state, exp)?;
         bv_typ.expect_bool(&exp.span)?;
         *id_idx = state.id_idx;
@@ -241,6 +239,9 @@ struct State {
     pub decls: Vec<(Ident, air::ast::Typ)>,
     pub scope_map: ScopeMap<crate::ast::VarIdent, BvTyp>,
     pub id_idx: u64,
+    // Empty for ordinary bit_vector assertions. Only translation checks
+    // supply an interpretation of immutable, by-value input arrays.
+    input_arrays: HashMap<VarIdent, Ident>,
 }
 
 fn bitwidth_exact(state: &mut State, w: IntegerTypeBitwidth) -> u32 {
@@ -584,6 +585,28 @@ fn bv_exp_to_expr(ctx: &Ctx, state: &mut State, exp: &Exp) -> Result<BvExpr, Vir
         },
         ExpX::UnaryOpr(UnaryOpr::Box(_) | UnaryOpr::Unbox(_), exp) => {
             bv_exp_to_expr(ctx, state, exp)
+        }
+        ExpX::Binary(BinaryOp::Index(crate::ast::ArrayKind::Array), base, key)
+            if !state.input_arrays.is_empty() =>
+        {
+            let ExpX::Var(id) = &base.x else {
+                return Err(error(&base.span, "expected an immutable input array"));
+            };
+            if state.scope_map.get(id).is_some() || !matches!(*key.typ, TypX::Int(IntRange::USize))
+            {
+                return Err(error(&key.span, "expected direct usize indexing of an input array"));
+            }
+            let input = state
+                .input_arrays
+                .get(id)
+                .ok_or_else(|| error(&base.span, "expected a direct array input"))?
+                .clone();
+            let index = bv_exp_to_expr(ctx, state, key)?;
+            let (old, ext) = index.bv_typ.expect_bv(&key.span)?;
+            let width = width_of_int_range(state, &key.span, &IntRange::USize)?;
+            let index = extend_or_trunc(&index.expr, ext, old, width);
+            let expr = air::ast_util::ident_apply(&input, &vec![index]);
+            Ok(BvExpr { expr, bv_typ: bv_typ_for_vir_typ(state, &exp.span, &exp.typ)? })
         }
         ExpX::Binary(BinaryOp::Inequality(ineq), lhs, rhs) => {
             let lhs = bv_exp_to_expr(ctx, state, lhs)?;
@@ -1460,6 +1483,16 @@ fn if_then_arbitrary(
 }
 
 impl State {
+    fn new(arch: ArchWordBits, id_idx: u64) -> Self {
+        Self {
+            arch,
+            id_idx,
+            decls: vec![],
+            scope_map: ScopeMap::new(),
+            input_arrays: HashMap::new(),
+        }
+    }
+
     fn fresh_id(&mut self) -> Ident {
         let idx = self.id_idx;
         self.id_idx += 1;

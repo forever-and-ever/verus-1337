@@ -1,16 +1,16 @@
 //! The reference side uses Verus's own bit-vector lowering, before polymorphic
 //! boxing. An assert or proof-only assume is not a premise of equivalence.
 
-use super::{Check, Model, RESULT, Scalar, assertion, assign, block, branch, input, var};
+use super::{Check, Input, Model, RESULT, Scalar, assertion, assign, block, branch, input, var};
 use air::ast::{DeclX, Expr, Stmt, StmtX};
 use air::ast_util::{ident_var, mk_and, mk_false};
 use std::collections::HashSet;
 use std::sync::Arc;
-use vir::ast::{ArchWordBits, IntRange, Mode, Typ, TypX};
+use vir::ast::{ArchWordBits, IntRange, Mode, Primitive, Typ, TypX};
 use vir::bitvector_to_air::MachineEncoder;
 use vir::context::Ctx;
 use vir::def::suffix_local_unique_id as name;
-use vir::sst::{Exp, ExpX, FunctionSst, Stm, StmX};
+use vir::sst::{Exp, ExpX, FunctionSst, LocalDeclKind, Stm, StmX};
 
 const EXIT: &str = "check%exit";
 
@@ -31,6 +31,17 @@ impl Encoder<'_> {
             TypX::Int(IntRange::ISize) => Ok(Scalar::Signed(self.word_bits)),
             _ => Err("expected machine integer or bool in SST".into()),
         }
+    }
+
+    fn input(&self, typ: &Typ) -> Check<Input> {
+        if let TypX::Primitive(Primitive::Array, args) = &**typ
+            && let [item, n] = args.as_slice()
+            && let TypX::ConstInt(n) = &**n
+        {
+            let len = n.try_into().map_err(|_| "expected concrete array length")?;
+            return Ok(Input::Array { element: self.scalar(item)?, len });
+        }
+        Ok(Input::Scalar(self.scalar(typ)?))
     }
 
     fn boolean(&mut self, exp: &Exp) -> Check<Expr> {
@@ -111,16 +122,30 @@ pub(super) fn encode(ctx: &Ctx, word_bits: u32, func: &FunctionSst) -> Check<Mod
     let mut inputs = vec![];
     let mut init = vec![];
     for d in code.local_decls.iter() {
+        if matches!(d.kind, LocalDeclKind::Param { mutable: false })
+            && matches!(encoder.input(&d.typ)?, Input::Array { .. })
+        {
+            continue;
+        }
         decls.push(var(name(&d.ident), encoder.scalar(&d.typ)?));
     }
     for (i, param) in f.pars.iter().enumerate() {
         if param.x.mode != Mode::Exec {
             return Err("ghost parameters are not supported".into());
         }
-        let scalar = encoder.scalar(&param.x.typ)?;
-        inputs.push(scalar);
-        decls.push(Arc::new(DeclX::Const(input(i), scalar.typ())));
-        init.push(assign(name(&param.x.name), ident_var(&input(i))));
+        let shape = encoder.input(&param.x.typ)?;
+        inputs.push(shape);
+        match shape {
+            Input::Scalar(scalar) => {
+                decls.push(Arc::new(DeclX::Const(input(i), scalar.typ())));
+                init.push(assign(name(&param.x.name), ident_var(&input(i))));
+            }
+            Input::Array { element, .. } => {
+                let domain = Arc::new(vec![air::ast_util::bv_typ(word_bits)]);
+                decls.push(Arc::new(DeclX::Fun(input(i), domain, element.typ())));
+                encoder.machine.bind_array(param.x.name.clone(), input(i));
+            }
+        }
     }
     let pre = if code.reqs.is_empty() {
         None

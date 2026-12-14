@@ -133,6 +133,7 @@ pub struct Context {
         std::rc::Rc<std::cell::RefCell<dyn crate::query_result_observer::QueryResultObserver>>,
     >,
     pub(crate) ignore_unexpected_smt: bool,
+    pub(crate) require_decision: bool,
     pub(crate) rlimit: u32,
     pub(crate) air_initial_log: Emitter,
     pub(crate) air_middle_log: Emitter,
@@ -190,6 +191,7 @@ impl Context {
             air_observer: None,
             query_result_observer: None,
             ignore_unexpected_smt: false,
+            require_decision: false,
             rlimit: 0,
             air_initial_log: Emitter::new(
                 message_interface.clone(),
@@ -295,6 +297,12 @@ impl Context {
 
     pub fn get_solver(&self) -> &SmtSolver {
         &self.solver
+    }
+
+    /// An incomplete model can help explain a failed proof, but must
+    /// never serve as positive evidence that an input domain is inhabited.
+    pub fn require_decision(&mut self) {
+        self.require_decision = true;
     }
 
     pub fn set_ignore_unexpected_smt(&mut self, ignore_unexpected_smt: bool) {

@@ -18,14 +18,19 @@ pub struct Checks {
     #[arg(long, value_name = "PATH@ARG[=held|released]")]
     check_custody: Vec<custody::Request>,
 
-    /// Prove that the checked scalar function and its erased rustc MIR agree. Repeatable.
+    /// Also check the root crate with Rust's ordinary macro erasure, before compiling.
+    #[arg(long)]
+    pub(crate) check_plain: bool,
+
+    /// Compare the proof and rustc MIR on scalars and fixed array inputs. Repeatable.
     #[arg(long, value_name = "PATH")]
     pub(crate) check_translation: Vec<String>,
 }
 
 impl Checks {
     pub fn count(&self) -> usize {
-        self.check_custody.len() + self.check_translation.len()
+        let targets = self.check_custody.len() + self.check_translation.len();
+        if self.check_plain { 2 * targets } else { targets }
     }
 
     pub fn requested(&self) -> bool {
@@ -47,11 +52,35 @@ impl<'a> Session<'a> {
             .then_some(Self { args: &verifier.args, subjects: &verifier.translations })
     }
 
-    pub fn run(self, tcx: TyCtxt<'_>) {
+    /// Reject differences in cfg selection between a stub-preserving
+    /// Verus build and an ordinary client of verus! or verus_verify.
+    /// This checks the root crate with the same externs, not a rebuild of
+    /// its dependencies under a different Cargo feature graph.
+    pub fn preflight(&self, rustc_args: &[String]) -> Result<(), ()> {
+        if !self.args.mir_checks.check_plain {
+            return Ok(());
+        }
+        let mut callbacks = Plain(Some(self));
+        crate::driver::run_driver(rustc_args, &mut callbacks)?;
+        if callbacks.0.is_some() {
+            eprintln!("error: rustc did not run the plain MIR checks");
+            return Err(());
+        }
+        Ok(())
+    }
+
+    pub fn run(&self, tcx: TyCtxt<'_>) {
+        if cfg_set(tcx, "verus_keep_ghost_body") {
+            tcx.dcx().fatal("MIR checks require ghost bodies to be erased");
+        }
+        let pass = if cfg_set(tcx, "verus_keep_ghost") { "Verus" } else { "plain Rust" };
         for path in &self.args.mir_checks.check_translation {
             let id = resolve(tcx, path);
             if let Err(reason) = self.subjects.check(self.args, tcx, id, path) {
-                tcx.dcx().span_fatal(tcx.def_span(id), format!("translation of {path}: {reason}"));
+                tcx.dcx().span_fatal(
+                    tcx.def_span(id),
+                    format!("{pass} translation of {path}: {reason}"),
+                );
             }
         }
         for request in &self.args.mir_checks.check_custody {
@@ -59,10 +88,48 @@ impl<'a> Session<'a> {
             if let Err(reason) = custody::check(tcx, id, request) {
                 tcx.dcx().span_fatal(
                     tcx.def_span(id),
-                    format!("custody of {} argument {}: {reason}", request.path, request.arg),
+                    format!(
+                        "{pass} custody of {} argument {}: {reason}",
+                        request.path, request.arg
+                    ),
                 );
             }
         }
+    }
+}
+
+fn cfg_set(tcx: TyCtxt<'_>, name: &str) -> bool {
+    tcx.sess.config.contains(&(rustc_span::Symbol::intern(name), None))
+}
+
+struct Plain<'a, 'v>(Option<&'a Session<'v>>);
+
+impl rustc_driver::Callbacks for Plain<'_, '_> {
+    fn config(&mut self, config: &mut rustc_interface::interface::Config) {
+        // In particular don't write dep-info before after_analysis, or
+        // share incremental state with the actual build.
+        use rustc_session::config::{OutputType, OutputTypes};
+        // Cargo can supply these through workspace rustflags even before
+        // Verus adds its own cfgs. Remove just the Verus erasure selectors.
+        config.crate_cfg.retain(|cfg| {
+            !matches!(cfg.trim(), "verus_only" | "verus_keep_ghost" | "verus_keep_ghost_body")
+        });
+        config.opts.output_types = OutputTypes::new(&[(OutputType::Metadata, None)]);
+        config.opts.incremental = None;
+        config.output_dir = None;
+        config.output_file = None;
+    }
+
+    fn after_analysis<'tcx>(
+        &mut self,
+        _: &rustc_interface::interface::Compiler,
+        tcx: TyCtxt<'tcx>,
+    ) -> rustc_driver::Compilation {
+        if cfg_set(tcx, "verus_only") || cfg_set(tcx, "verus_keep_ghost") {
+            tcx.dcx().fatal("--check-plain cannot inherit Verus-specific cfg flags");
+        }
+        self.0.take().expect("single plain analysis").run(tcx);
+        rustc_driver::Compilation::Stop
     }
 }
 

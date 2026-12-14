@@ -89,8 +89,9 @@ impl Subjects {
         let check = |assertion: Stmt| {
             let query = Arc::new(QueryX { local: local.clone(), assertion });
             let mut ctx = Context::new(message.clone(), args.solver);
-            // The quantified theory configuration is unnecessarily costly
-            // for a fresh, pure bit-vector equivalence query.
+            ctx.require_decision();
+            // Neither the bit-vector operations nor immutable array selectors
+            // need quantifier heuristics.
             if args.solver == SmtSolver::Cvc5 {
                 ctx.set_solver_option("air_recommended_options", "true");
             }
@@ -113,7 +114,9 @@ impl Subjects {
                 ValidityResult::Invalid(..) => {
                     Err("solver returned no counterexample model".into())
                 }
-                ValidityResult::Canceled => Err("translation solver exhausted its budget".into()),
+                ValidityResult::Canceled => {
+                    Err("translation solver did not decide the query".into())
+                }
                 ValidityResult::TypeError(e) | ValidityResult::UnexpectedOutput(e) => Err(e),
             }
         };
@@ -173,8 +176,17 @@ impl Scalar {
     }
 }
 
+/// A fixed array is a single shared arbitrary function from the target's
+/// usize to its element bits. On valid indices this ranges over *every*
+/// array of the declared length, without an enumeration or a size cutoff.
+#[derive(PartialEq, Eq, Copy, Clone, Debug)]
+enum Input {
+    Scalar(Scalar),
+    Array { element: Scalar, len: u64 },
+}
+
 struct Model {
-    inputs: Vec<Scalar>,
+    inputs: Vec<Input>,
     output: Scalar,
     decls: Vec<Decl>,
     init: Vec<Stmt>,

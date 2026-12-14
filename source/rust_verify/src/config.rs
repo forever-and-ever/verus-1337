@@ -934,6 +934,9 @@ pub fn parse_args_with_imports(
         }
     }
 
+    if args.mir_checks.check_plain && !args.mir_checks.requested() {
+        error("--check-plain needs --check-translation or --check-custody".to_owned());
+    }
     if args.mir_checks.requested() && (args.no_erasure_check || args.no_lifetime || args.no_verify)
     {
         error(
