@@ -1,13 +1,8 @@
 use std::path::PathBuf;
 
 use anyhow::Context;
-use cargo_verus_toolchains::{
-    external_deps, format_manifest,
-    versions::{get_verus_version, get_vstd_version},
-};
+use cargo_verus_toolchains::{format_manifest, versions::create_toolchain};
 use clap::Parser;
-
-type Toolchain = cargo_verus_toolchains::Toolchain<String>;
 
 fn main() -> anyhow::Result<()> {
     use std::io::Write;
@@ -42,13 +37,4 @@ struct Cli {
     /// The manifest is for a rolling release.
     #[arg(long)]
     pub rolling: bool,
-}
-
-fn create_toolchain(is_rolling: bool) -> anyhow::Result<Toolchain> {
-    let (verus, _) = get_verus_version(false)?;
-    let vstd = get_vstd_version(is_rolling)?;
-    let z3 = external_deps::Z3_VERSION.to_string();
-    let cvc5 = external_deps::CVC5_VERSION.to_string();
-    let singular = external_deps::SINGULAR_VERSION.to_string();
-    Ok(Toolchain { verus, vstd, z3, cvc5, singular })
 }

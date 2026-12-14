@@ -32,6 +32,11 @@ command verifies, compiles and runs the [examples](examples/checked),
 requires specific bad variants to fail, then runs the same sources under
 ordinary Cargo. The AVX2 example reports a skip on hardware without AVX2.
 
+On a clean Git build, `cargo verus new --lib sample` pins `vstd` to the
+full commit in this fork. For an unpublished commit, set `vstd` to a path
+dependency on the matching `source/vstd` directory instead. A version
+ending in `.dirty` already uses the in-tree path.
+
 The following commands also run from `source/`:
 
 ```sh

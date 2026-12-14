@@ -2,36 +2,41 @@ use std::{path::PathBuf, process::Command};
 
 use anyhow::{Context, Result, bail};
 
-type Crate = crate::Crate<String>;
+use crate::{Crate, Toolchain, external_deps};
 
 pub fn get_verus_version(mark_dirty: bool) -> Result<(String, String)> {
-    let rev_full = get_git_rev(None)?;
-    let rev = get_git_rev(Some(7))?;
-    let date_str = run_command(&["git", "show", "-s", "--format=%cs", "HEAD"])?;
-    let date_re =
-        regex::Regex::new(r"^(\d{4})-(\d{2})-(\d{2})$").context("regex is well formed")?;
-    let date_captures = date_re
-        .captures(date_str.trim())
-        .context(format!("unexpected date string {date_str:?}"))?;
-    let year = &date_captures[1];
-    let month = &date_captures[2];
-    let day = &date_captures[3];
+    // The public version and the dependency pin must identify the same
+    // object even if the checkout advances while we build.
+    let record = run_command(&[
+        "git",
+        "show",
+        "-s",
+        "--no-show-signature",
+        "--abbrev=7",
+        "--format=%H %h %cs",
+        "HEAD",
+    ])?;
+    let pattern = regex::Regex::new(r"^([0-9a-f]+) ([0-9a-f]+) (\d{4})-(\d{2})-(\d{2})$")
+        .context("invalid version pattern")?;
+    let (_, [full, short, year, month, day]) = pattern
+        .captures(record.trim())
+        .context(format!("unexpected Git version {record:?}"))?
+        .extract();
 
-    let dirty = if !mark_dirty || run_command(&["git", "diff", "--exit-code", "HEAD"]).is_ok() {
+    let dirty = if !mark_dirty || run_command(&["git", "diff", "--quiet", full]).is_ok() {
         ""
     } else {
         ".dirty"
     };
 
-    Ok((format!("0.{year}.{month}.{day}.{rev}{dirty}"), rev_full))
+    Ok((format!("0.{year}.{month}.{day}.{short}{dirty}"), full.into()))
 }
 
-pub fn get_vstd_version(is_rolling: bool) -> Result<Crate> {
-    if is_rolling {
-        // For a rolling release, pin to the Git commit.
-        let rev = get_git_rev(None)?;
-        let git = "https://github.com/verus-lang/verus.git".into();
-        Ok(Crate::GitCommit { git, rev })
+/// Shared by create-manifest and the source build of cargo-verus.
+pub fn create_toolchain(is_rolling: bool) -> Result<Toolchain> {
+    let (verus, rev) = get_verus_version(false)?;
+    let vstd = if is_rolling {
+        Crate::GitCommit { git: "https://github.com/forever-and-ever/verus-1337.git".into(), rev }
     } else {
         // For a stable release, use the latest published version.
         const VSTD_CARGO_TOML: &str = "vstd/Cargo.toml";
@@ -47,26 +52,12 @@ pub fn get_vstd_version(is_rolling: bool) -> Result<Crate> {
         let toml::Value::String(version) = value else {
             bail!("version is not a string");
         };
-        Ok(Crate::Registry(version.into()))
-    }
-}
-
-/// Get the revision of `HEAD`.
-///
-/// With `abbreviate_to`, shorten the revision to that many hexadecimal digits.
-/// Without it, use the full commit hash, which is what Cargo reports for a Git
-/// dependency.
-fn get_git_rev(abbreviate_to: Option<usize>) -> Result<String> {
-    let short_flag = abbreviate_to.map(|len| format!("--short={len}"));
-
-    let mut args = vec!["git", "rev-parse", "-q"];
-    if let Some(short_flag) = &short_flag {
-        args.push(short_flag);
-    }
-    args.push("HEAD");
-
-    let raw_rev = run_command(&args)?;
-    Ok(raw_rev.trim().to_owned())
+        Crate::Registry(version.into())
+    };
+    let z3 = external_deps::Z3_VERSION.to_string();
+    let cvc5 = external_deps::CVC5_VERSION.to_string();
+    let singular = external_deps::SINGULAR_VERSION.to_string();
+    Ok(Toolchain { verus, vstd, z3, cvc5, singular })
 }
 
 /// Get the existing Git files that determine the current `HEAD` commit.
