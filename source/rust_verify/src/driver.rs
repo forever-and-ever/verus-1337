@@ -116,13 +116,14 @@ In the long run, we'd like to move to a model where rustc only runs once on the 
 This would avoid the complex interleaving above and avoid needing to use lifetime.rs
 for all functions (it would only be needed for functions with tracked data in proof code).
 */
-struct CompilerCallbacksEraseMacro {
+struct CompilerCallbacksEraseMacro<'a> {
+    pending: Option<&'a crate::mir_checks::Checks>,
     pub do_compile: bool,
     pub override_stability: bool,
     pub second_pass_dep_info: Option<std::path::PathBuf>,
 }
 
-impl rustc_driver::Callbacks for CompilerCallbacksEraseMacro {
+impl rustc_driver::Callbacks for CompilerCallbacksEraseMacro<'_> {
     // Adding `override_stability` and `stable_attr` functions is a hacky solution specifically for verifying core,
     // to fix an issue with stability attributes.
     fn config(&mut self, config: &mut rustc_interface::interface::Config) {
@@ -157,8 +158,11 @@ impl rustc_driver::Callbacks for CompilerCallbacksEraseMacro {
     fn after_analysis<'tcx>(
         &mut self,
         _compiler: &rustc_interface::interface::Compiler,
-        _tcx: TyCtxt<'tcx>,
+        tcx: TyCtxt<'tcx>,
     ) -> rustc_driver::Compilation {
+        if let Some(checks) = self.pending.take() {
+            checks.run(tcx);
+        }
         if self.do_compile {
             rustc_driver::Compilation::Continue
         } else {
@@ -184,8 +188,10 @@ pub(crate) fn run_with_erase_macro_compile(
     mut rustc_args: Vec<String>,
     do_compile: bool,
     vstd: Vstd,
+    checks: &crate::mir_checks::Checks,
 ) -> Result<Option<std::path::PathBuf>, ()> {
     let mut callbacks = CompilerCallbacksEraseMacro {
+        pending: checks.requested().then_some(checks),
         do_compile,
         override_stability: matches!(vstd, Vstd::IsCore | Vstd::ImportedViaCore),
         second_pass_dep_info: None,
@@ -215,6 +221,10 @@ pub(crate) fn run_with_erase_macro_compile(
         rustc_args.extend(["-A", a].map(|s| s.to_string()));
     }
     run_compiler(rustc_args, true, true, &mut callbacks)?;
+    if callbacks.pending.is_some() {
+        eprintln!("error: rustc did not run the requested MIR checks");
+        return Err(());
+    }
     Ok(callbacks.second_pass_dep_info)
 }
 
@@ -348,7 +358,12 @@ pub fn run(
         Err(())
     } else if verifier.has_second_compile_pass() {
         let do_compile = verifier.compile || verifier.via_cargo_args.is_some();
-        run_with_erase_macro_compile(rustc_args, do_compile, verifier.args.vstd)
+        run_with_erase_macro_compile(
+            rustc_args,
+            do_compile,
+            verifier.args.vstd,
+            &verifier.args.mir_checks,
+        )
     } else {
         Ok(None)
     };
@@ -379,6 +394,9 @@ pub fn run(
         return (verifier, stats, Err(()));
     }
 
+    if verifier.args.mir_checks.requested() {
+        verifier.report_results();
+    }
     (verifier, stats, Ok(()))
 }
 

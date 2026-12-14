@@ -187,6 +187,7 @@ pub enum Vstd {
 
 #[derive(Debug)]
 pub struct ArgsX {
+    pub mir_checks: crate::mir_checks::Checks,
     pub export: Option<String>,
     pub import: Vec<(String, String)>,
     pub verify_root: bool,
@@ -242,6 +243,7 @@ impl ArgsX {
             import: Default::default(),
             verify_root: Default::default(),
             verify_module: Default::default(),
+            mir_checks: Default::default(),
             verify_only_module: Default::default(),
             verify_function: Default::default(),
             no_external_by_default: Default::default(),
@@ -331,6 +333,9 @@ fn default_num_threads() -> usize {
 #[derive(clap::Parser, Debug)]
 #[command(name = "verus", about = "The Verus verifier")]
 pub struct VerusCli {
+    #[command(flatten)]
+    pub mir_checks: crate::mir_checks::Checks,
+
     /// Print version information (add `--output-json` to print as json)
     #[arg(long)]
     pub version: bool,
@@ -760,6 +765,7 @@ pub fn parse_args_with_imports(
     };
 
     let args = ArgsX {
+        mir_checks: cli.mir_checks.clone(),
         verify_root: cli.verify_root,
         export: cli.export.clone(),
         import: import,
@@ -926,6 +932,13 @@ pub fn parse_args_with_imports(
                 error(format!("`-V {key}` is not allowed with `--{OPT_NO_CHEATING}`"));
             }
         }
+    }
+
+    if args.mir_checks.requested() && (args.no_erasure_check || args.no_lifetime || args.no_verify)
+    {
+        error(
+            "MIR checks require verification, lifetime checking and the erasure pass".to_string(),
+        );
     }
 
     if args.compile && args.no_erasure_check {

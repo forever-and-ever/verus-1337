@@ -3423,16 +3423,29 @@ impl VerifierCallbacksEraseMacro {
             reporter.report_as(&err.to_any(), MessageLevel::Error);
             self.verifier.encountered_vir_error = true;
         }
-        if !self.verifier.args.output_json
-            && !self.verifier.args.no_verify
-            && !self.verifier.encountered_error
-            && !self.verifier.encountered_vir_error
+        if !self.verifier.args.mir_checks.requested() {
+            self.verifier.report_results();
+        }
+    }
+}
+
+impl Verifier {
+    pub(crate) fn report_results(&self) {
+        if !self.args.output_json
+            && !self.args.no_verify
+            && !self.encountered_error
+            && !self.encountered_vir_error
         {
             println!(
-                "verification results:: {} verified, {} errors{}",
-                self.verifier.count_verified,
-                self.verifier.count_errors,
-                if !crate::driver::is_verifying_entire_crate(&self.verifier) {
+                "verification results:: {} verified, {} errors{}{}",
+                self.count_verified,
+                self.count_errors,
+                if self.args.mir_checks.requested() {
+                    format!(", MIR checks: {}", self.args.mir_checks.count())
+                } else {
+                    String::new()
+                },
+                if !crate::driver::is_verifying_entire_crate(self) {
                     " (partial verification with `--verify-*`)"
                 } else {
                     ""

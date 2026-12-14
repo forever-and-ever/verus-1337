@@ -550,6 +550,9 @@ pub fn main() {
             "encountered-error": status.is_err(),
             "encountered-vir-error": verifier.encountered_vir_error,
         });
+        if status.is_ok() && verifier.args.mir_checks.requested() {
+            res["mir-checks"] = serde_json::json!(verifier.args.mir_checks.count());
+        }
         if rust_verify::driver::is_verifying_entire_crate(&verifier) {
             res["success"] = serde_json::json!(
                 !status.is_err() && !verifier.encountered_vir_error && verifier.count_errors == 0

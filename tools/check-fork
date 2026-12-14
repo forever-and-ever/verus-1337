@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# Run with the path to a built Verus launcher. Do not pick up an installed copy.
+set -euo pipefail
+verus=${1:?usage: tools/check-fork path/to/verus}
+here=$(cd -- "$(dirname -- "$0")/../examples/checked" && pwd)
+scratch=$(mktemp -d)
+trap 'rm -rf -- "$scratch"' EXIT
+
+reject() {
+    local message=$1
+    shift
+    if "$verus" --no-cheating --cfg negative --compile -o "$scratch/rejected" "$@" >"$scratch/log" 2>&1 ||
+        [[ -e "$scratch/rejected" ]] || ! grep -Fq -- "$message" "$scratch/log"; then
+        cat "$scratch/log" >&2
+        echo "expected rejection: $message" >&2
+        exit 1
+    fi
+}
+
+file="$here/custody.rs"
+"$verus" --no-cheating --compile "$file" -o "$scratch/custody" \
+    --check-custody scoped@1 --check-custody double@1=held --check-custody unlock@1=released
+"$scratch/custody"
+reject 'still held at suspension' "$file" --check-custody double@1=released
+reject 'dropped before suspension' "$file" --check-custody unlock@1=held
+reject 'untracked transfer' "$file" --check-custody leak@1
+reject 'untracked transfer' "$file" --check-custody replace@1
