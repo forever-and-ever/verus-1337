@@ -90,8 +90,14 @@ pub fn build_vstd(vstd_build: &VstdBuild, mut command: Command) -> Result<ExitCo
         get_artifact_file("verus_state_machines_macros", DLL_EXTENSION)?;
 
     fn copy_file(src: &Utf8Path, dst: &Utf8Path) -> Result<()> {
-        let _ = std::fs::copy(src.as_std_path(), dst.as_std_path())
+        // A verifier or rust-analyzer can be reading vstd.vir or have a
+        // proc macro mapped even during a cached build. Never truncate a
+        // live artifact. Each complete file replaces its predecessor.
+        let parent = dst.parent().context("missing artifact directory")?;
+        let tmp = tempfile::NamedTempFile::new_in(parent)?;
+        std::fs::copy(src.as_std_path(), tmp.path())
             .with_context(|| format!("copying {src} to {dst}"))?;
+        tmp.persist(dst).with_context(|| format!("publishing {dst}"))?;
         Ok(())
     }
 
