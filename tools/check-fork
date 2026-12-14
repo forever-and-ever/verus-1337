@@ -46,7 +46,8 @@ file="$here/translation.rs"
     --check-translation transfer --check-translation raise --check-translation last
 "$scratch/translation"
 # rustc inlines primitive From conversions in optimized MIR.
-"$verus" --no-cheating --check-plain --check-translation wide_quotient -C opt-level=3 "$file"
+"$verus" --no-cheating --check-plain --check-translation wide_quotient -C opt-level=3 "$file" \
+    --export "$scratch/checked.vir"
 reject 'return different values' "$file" --check-translation drift
 reject 'return different values' "$file" --check-translation wrong_second
 reject 'different final contents of argument 1' "$file" --check-translation lost_write
@@ -55,7 +56,13 @@ reject 'different final contents of argument 1' "$file" --check-translation reor
 reject 'MIR can panic' "$file" --check-translation panic_only
 # This fault is intentionally invisible to the ordinary stub-preserving pass.
 "$verus" --no-cheating --cfg negative "$file" --check-translation plain_drift
-reject 'return different values' "$file" --check-plain --check-translation plain_drift
+# The first pass has already serialized its public contracts. A failed
+# check must not publish those contracts to the next crate.
+test -s "$scratch/checked.vir"
+printf 'prior\n' >"$scratch/checked.vir"
+reject 'return different values' "$file" --check-plain --check-translation plain_drift \
+    --export "$scratch/checked.vir"
+grep -qx 'prior' "$scratch/checked.vir"
 reject 'empty input domain' "$file" --check-translation vacuous
 reject 'expected machine integer or bool' "$file" --check-translation pointer
 

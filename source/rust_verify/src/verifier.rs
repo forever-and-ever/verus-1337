@@ -349,6 +349,7 @@ pub struct Verifier {
     dep_tracker: Option<crate::cargo_verus_dep_tracker::DepTracker>,
     import_virs_via_cargo: Option<Vec<(String, String)>>,
     export_vir_path_via_cargo: Option<std::path::PathBuf>,
+    pub(crate) pending_export: Option<crate::import_export::PendingExport>,
     pub(crate) compile: bool,
     /// Only set by Verus's own tests (see `--internal-test-mode` in main.rs)
     pub allow_hand_written_internal_attrs: bool,
@@ -548,6 +549,7 @@ impl Verifier {
             translations: Default::default(),
             import_virs_via_cargo: None,
             export_vir_path_via_cargo: None,
+            pending_export: None,
             compile,
             allow_hand_written_internal_attrs: false,
 
@@ -600,6 +602,7 @@ impl Verifier {
             dep_tracker: None,
             import_virs_via_cargo: self.import_virs_via_cargo.clone(),
             export_vir_path_via_cargo: self.export_vir_path_via_cargo.clone(),
+            pending_export: None,
             compile: self.compile,
             allow_hand_written_internal_attrs: self.allow_hand_written_internal_attrs,
 
@@ -2849,7 +2852,7 @@ impl Verifier {
             crate_id: spans.local_crate.as_u64(),
             original_files: spans.local_files.clone(),
         };
-        crate::import_export::export_crate(
+        self.pending_export = crate::import_export::export_crate(
             &self.args,
             &self.export_vir_path_via_cargo,
             crate_metadata,

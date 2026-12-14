@@ -58,12 +58,27 @@ pub(crate) fn import_crates(
     Ok(ImportOutput { vir_crates, metadatas })
 }
 
+/// The front end serializes VIR before proof and erasure checks. With MIR
+/// validation enabled, a failed run must not replace the importable crate.
+pub(crate) struct PendingExport {
+    staged: tempfile::TempPath,
+    destination: std::path::PathBuf,
+}
+
+impl PendingExport {
+    pub(crate) fn publish(self) -> Result<(), String> {
+        self.staged
+            .persist(&self.destination)
+            .map_err(|e| format!("could not publish exported library {:?}: {e}", self.destination))
+    }
+}
+
 pub(crate) fn export_crate(
     args: &Args,
     export_vir_path_via_cargo: &Option<std::path::PathBuf>,
     vir_metadata: CrateMetadata,
     vir_crate: Krate,
-) -> Result<(), VirErr> {
+) -> Result<Option<PendingExport>, VirErr> {
     let export = args.export.as_ref().map(|s| s.clone().into());
     if let Some(file_path) = export.as_ref().or(export_vir_path_via_cargo.as_ref()) {
         // for efficiency's sake, prune out elements of AST that won't be needed by importers:
@@ -82,15 +97,18 @@ pub(crate) fn export_crate(
         }
         let vir_crate = Arc::new(kratex);
 
-        let mut file = std::io::BufWriter::new(match std::fs::File::create(file_path) {
-            Ok(file) => file,
-            Err(err) => {
-                return Err(io_vir_err(
-                    format!("could not create exported library file `{:?}`", file_path),
-                    err,
-                ));
-            }
-        });
+        let create_err =
+            |err| io_vir_err(format!("could not create exported library file {file_path:?}"), err);
+        let (file, pending) = if args.mir_checks.requested() {
+            let dir =
+                file_path.parent().ok_or_else(|| crate::util::error("missing export directory"))?;
+            let (file, staged) =
+                tempfile::NamedTempFile::new_in(dir).map_err(create_err)?.into_parts();
+            (file, Some(PendingExport { staged, destination: file_path.clone() }))
+        } else {
+            (std::fs::File::create(file_path).map_err(create_err)?, None)
+        };
+        let mut file = std::io::BufWriter::new(file);
         let krate_with_metadata = CrateWithMetadata { krate: vir_crate, metadata: vir_metadata };
         if let Err(err) = bincode_next::serde::encode_into_std_write(
             &krate_with_metadata,
@@ -109,8 +127,7 @@ pub(crate) fn export_crate(
                 err,
             ));
         }
-        //serde_json::to_writer(file, &vir_crate).expect("write crate to file");
-        //serde_json::to_writer_pretty(file, &vir_crate).expect("write crate to file");
+        return Ok(pending);
     }
-    Ok(())
+    Ok(None)
 }

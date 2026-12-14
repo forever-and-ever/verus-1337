@@ -61,17 +61,31 @@ impl<'a> Session<'a> {
     /// Verus build and an ordinary client of verus! or verus_verify.
     /// This checks the root crate with the same externs, not a rebuild of
     /// its dependencies under a different Cargo feature graph.
-    pub fn preflight(&self, rustc_args: &[String]) -> Result<(), ()> {
+    pub fn preflight(
+        &self,
+        rustc_args: &[String],
+        track_deps: bool,
+    ) -> Result<Option<rustc_dep_info::Contents>, ()> {
         if !self.args.mir_checks.check_plain {
-            return Ok(());
+            return Ok(None);
         }
-        let mut callbacks = Plain(Some(self));
+        // cfg can select a source file or environment variable seen by
+        // neither Verus pass. Cargo must still invalidate the proof on change.
+        let deps = track_deps
+            .then(|| tempfile::NamedTempFile::new().map(|f| f.into_temp_path()))
+            .transpose()
+            .map_err(|e| eprintln!("error: cannot stage plain dep-info: {e}"))?;
+        let mut callbacks = Plain { pending: Some(self), deps: deps.as_deref() };
         crate::driver::run_driver(rustc_args, &mut callbacks)?;
-        if callbacks.0.is_some() {
+        if callbacks.pending.is_some() {
             eprintln!("error: rustc did not run the plain MIR checks");
             return Err(());
         }
-        Ok(())
+        let Some(path) = deps else { return Ok(None) };
+        let mut info = rustc_dep_info::Contents::read_file(&path)
+            .map_err(|e| eprintln!("error: cannot read plain dep-info: {e}"))?;
+        info.targets.clear(); // only the real build produces artifacts
+        Ok(Some(info))
     }
 
     pub fn run(&self, tcx: TyCtxt<'_>) {
@@ -104,19 +118,24 @@ fn cfg_set(tcx: TyCtxt<'_>, name: &str) -> bool {
     tcx.sess.config.contains(&(rustc_span::Symbol::intern(name), None))
 }
 
-struct Plain<'a, 'v>(Option<&'a Session<'v>>);
+struct Plain<'a, 'v> {
+    pending: Option<&'a Session<'v>>,
+    deps: Option<&'a std::path::Path>,
+}
 
 impl rustc_driver::Callbacks for Plain<'_, '_> {
     fn config(&mut self, config: &mut rustc_interface::interface::Config) {
-        // In particular don't write dep-info before after_analysis, or
-        // share incremental state with the actual build.
-        use rustc_session::config::{OutputType, OutputTypes};
+        use rustc_session::config::{OutFileName, OutputType, OutputTypes};
         // Cargo can supply these through workspace rustflags even before
         // Verus adds its own cfgs. Remove just the Verus erasure selectors.
         config.crate_cfg.retain(|cfg| {
             !matches!(cfg.trim(), "verus_only" | "verus_keep_ghost" | "verus_keep_ghost_body")
         });
-        config.opts.output_types = OutputTypes::new(&[(OutputType::Metadata, None)]);
+        let mut outputs = vec![(OutputType::Metadata, None)];
+        if let Some(path) = self.deps {
+            outputs.push((OutputType::DepInfo, Some(OutFileName::Real(path.to_owned()))));
+        }
+        config.opts.output_types = OutputTypes::new(&outputs);
         config.opts.incremental = None;
         config.output_dir = None;
         config.output_file = None;
@@ -130,7 +149,7 @@ impl rustc_driver::Callbacks for Plain<'_, '_> {
         if cfg_set(tcx, "verus_only") || cfg_set(tcx, "verus_keep_ghost") {
             tcx.dcx().fatal("--check-plain cannot inherit Verus-specific cfg flags");
         }
-        self.0.take().expect("single plain analysis").run(tcx);
+        self.pending.take().expect("single plain analysis").run(tcx);
         rustc_driver::Compilation::Stop
     }
 }

@@ -157,7 +157,7 @@ fn cargo_new_builds() {
     assert!(run.status.success());
 }
 
-fn cache_invalidation_project() -> tempfile::TempDir {
+fn cache_invalidation_project(source: &str) -> tempfile::TempDir {
     let project = tempdir().expect("Failed to create temporary project directory");
     let vstd_path = compute_test_dir("vstd");
     let vstd_path = Value::String(vstd_path.to_str().expect("valid unicode path").to_owned());
@@ -183,9 +183,54 @@ trusted_crates = ["vstd"]
     )
     .expect("write project manifest");
     fs::create_dir(project.path().join("src")).expect("create source directory");
-    fs::write(
-        project.path().join("src/lib.rs"),
-        r#"pub mod good {
+    fs::write(project.path().join("src/lib.rs"), source).expect("write project source");
+    project
+}
+
+#[test]
+fn cargo_invalidates_plain_only_inputs() {
+    // Neither Verus pass sees plain.rs. A successful check is reusable
+    // only while that third expansion's dependencies are also unchanged.
+    let project = cache_invalidation_project(
+        r#"
+#[cfg(verus_keep_ghost)]
+mod api {
+    use vstd::prelude::*;
+    verus! { pub fn echo(x: u64) -> (r: u64) ensures r == x { x } }
+}
+#[cfg(not(verus_keep_ghost))]
+#[path = "plain.rs"]
+mod api;
+pub use api::echo;
+"#,
+    );
+    let target = tempdir().expect("temporary target");
+    let plain = project.path().join("src/plain.rs");
+    let build = || {
+        run_cargo_verus_with_target(
+            &[
+                "build",
+                "--fwd-verus-args-to",
+                "roots",
+                "--",
+                "--check-plain",
+                "--check-translation",
+                "api::echo",
+            ],
+            project.path(),
+            target.path(),
+        )
+    };
+    fs::write(&plain, "pub fn echo(x: u64) -> u64 { x }").unwrap();
+    assert!(build().status.success());
+    fs::write(&plain, "pub fn echo(x: u64) -> u64 { x ^ 1 }").unwrap();
+    let result = build();
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(!result.status.success(), "reused a stale proof");
+    assert!(stderr.contains("plain Rust translation of api::echo"), "{}", stderr);
+}
+
+const SELECTORS: &str = r#"pub mod good {
     use vstd::prelude::*;
     verus! {
         pub proof fn valid() { assert(1 + 1 == 2); }
@@ -198,15 +243,11 @@ pub mod bad {
         pub proof fn invalid() ensures false {}
     }
 }
-"#,
-    )
-    .expect("write project source");
-    project
-}
+"#;
 
 #[test]
 fn cargo_verify_invalidates_cached_arguments() {
-    let project = cache_invalidation_project();
+    let project = cache_invalidation_project(SELECTORS);
     let target_dir = tempdir().expect("Failed to create temporary target directory");
 
     // Populate the cache without checking the invalid proof.
@@ -226,7 +267,7 @@ fn cargo_verify_invalidates_cached_arguments() {
 
 #[test]
 fn cargo_focus_invalidates_cached_module() {
-    let project = cache_invalidation_project();
+    let project = cache_invalidation_project(SELECTORS);
     let target_dir = tempdir().expect("Failed to create temporary target directory");
 
     let run = run_cargo_verus_with_target(

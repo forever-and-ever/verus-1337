@@ -191,15 +191,23 @@ pub struct Stats {
     pub time_compile: Duration,
 }
 
-pub(crate) fn run_with_erase_macro_compile(
+#[derive(Default)]
+struct Erasure {
+    dep_info: Option<std::path::PathBuf>,
+    plain: Option<rustc_dep_info::Contents>,
+}
+
+fn run_with_erase_macro_compile(
     mut rustc_args: Vec<String>,
     do_compile: bool,
     vstd: Vstd,
     pending: Option<crate::mir_checks::Session<'_>>,
-) -> Result<Option<std::path::PathBuf>, ()> {
-    if let Some(session) = &pending {
-        session.preflight(&rustc_args)?;
-    }
+    track_deps: bool,
+) -> Result<Erasure, ()> {
+    let plain = match &pending {
+        Some(session) => session.preflight(&rustc_args, track_deps)?,
+        None => None,
+    };
     let mut callbacks = CompilerCallbacksEraseMacro {
         pending,
         do_compile,
@@ -235,7 +243,7 @@ pub(crate) fn run_with_erase_macro_compile(
         eprintln!("error: rustc did not run the requested MIR checks");
         return Err(());
     }
-    Ok(callbacks.second_pass_dep_info)
+    Ok(Erasure { dep_info: callbacks.second_pass_dep_info, plain })
 }
 
 pub struct VerusRoot {
@@ -344,7 +352,7 @@ pub fn run(
     let first_pass_result =
         run_compiler(rustc_args_verify.clone(), true, false, &mut verifier_callbacks);
     let VerifierCallbacksEraseMacro {
-        verifier,
+        mut verifier,
         rust_start_time,
         rust_end_time,
         tc_start_time,
@@ -363,7 +371,13 @@ pub fn run(
         _ => Duration::new(0, 0),
     };
 
-    let first_pass_failed = first_pass_result.is_err() || verifier.encountered_vir_error;
+    // Keep the staging file on this stack: even on a failed run the
+    // Verifier itself can live until process::exit, which skips Drop.
+    let export = verifier.pending_export.take();
+    let first_pass_failed = first_pass_result.is_err()
+        || verifier.encountered_vir_error
+        || (verifier.args.mir_checks.requested()
+            && (verifier.encountered_error || verifier.count_errors != 0));
     let second_pass_result = if first_pass_failed {
         Err(())
     } else if verifier.has_second_compile_pass() {
@@ -373,19 +387,18 @@ pub fn run(
             do_compile,
             verifier.args.vstd,
             crate::mir_checks::Session::for_verifier(&verifier),
+            first_pass_dep_info.is_some(),
         )
     } else {
-        Ok(None)
+        Ok(Erasure::default())
     };
 
     let time2 = if first_pass_failed { time1 } else { Instant::now() };
 
     // Rustc writes dep-info after after_expansion, so combine files after the passes return.
-    let second_pass_dep_info = second_pass_result.as_ref().ok().and_then(|path| path.as_ref());
-    let dep_info_result = combine_dep_info(
-        first_pass_dep_info.as_deref(),
-        second_pass_dep_info.map(|path| path.as_path()),
-    );
+    let second_pass_failed = second_pass_result.is_err();
+    let dep_info_result =
+        combine_dep_info(first_pass_dep_info.as_deref(), second_pass_result.unwrap_or_default());
 
     let stats = Stats {
         time_rustc,
@@ -400,10 +413,16 @@ pub fn run(
     }
 
     // Run borrow checker and compiler with #[exec] (not #[proof])
-    if let Err(_) = second_pass_result {
+    if second_pass_failed {
         return (verifier, stats, Err(()));
     }
 
+    if let Some(export) = export
+        && let Err(err) = export.publish()
+    {
+        eprintln!("error: {err}");
+        return (verifier, stats, Err(()));
+    }
     if verifier.args.mir_checks.requested() {
         verifier.report_results();
     }
@@ -412,11 +431,11 @@ pub fn run(
 
 fn combine_dep_info(
     first_pass_dep_info: Option<&std::path::Path>,
-    second_pass_dep_info: Option<&std::path::Path>,
+    erasure: Erasure,
 ) -> Result<(), String> {
     use crate::verifier::rename_first_pass_dep_info;
 
-    match (first_pass_dep_info, second_pass_dep_info) {
+    match (first_pass_dep_info, erasure.dep_info.as_deref()) {
         (Some(original_first), Some(second)) => {
             let renamed_first = rename_first_pass_dep_info(original_first);
             let info_1 = rustc_dep_info::Contents::read_file(&renamed_first).map_err(|err| {
@@ -431,23 +450,25 @@ fn combine_dep_info(
             // Shared dependencies must not change between verification and compilation.
             let mut checksums_changed = false;
             let mut env_vars_changed = false;
-            let merged = info_1.merge(
-                info_2,
-                |source, meta_1, meta_2| {
-                    if meta_1 != meta_2 {
-                        checksums_changed = true;
-                        eprintln!("dep-info checksum changed between `rustc` passes: {source}");
-                    }
-                    meta_1
-                },
-                |key, val_1, val_2| {
-                    if val_1 != val_2 {
-                        env_vars_changed = true;
-                        eprintln!("dep-info env var changed between `rustc` passes: {key}");
-                    }
-                    val_1
-                },
-            );
+            let merged = std::iter::once(info_2).chain(erasure.plain).fold(info_1, |acc, info| {
+                acc.merge(
+                    info,
+                    |source, meta_1, meta_2| {
+                        if meta_1 != meta_2 {
+                            checksums_changed = true;
+                            eprintln!("dep-info checksum changed between `rustc` passes: {source}");
+                        }
+                        meta_1
+                    },
+                    |key, val_1, val_2| {
+                        if val_1 != val_2 {
+                            env_vars_changed = true;
+                            eprintln!("dep-info env var changed between `rustc` passes: {key}");
+                        }
+                        val_1
+                    },
+                )
+            });
             if checksums_changed || env_vars_changed {
                 return Err(format!(
                     "dep-info changes were detected between `rustc` passes, for details compare {} and {}",
