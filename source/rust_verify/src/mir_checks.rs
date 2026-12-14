@@ -14,8 +14,13 @@ use rustc_span::def_id::DefId;
 
 #[derive(clap::Args, Clone, Debug, Default)]
 pub struct Checks {
-    /// Check one Drop argument or direct acquisitions of a guard type on every exit. Repeatable.
-    #[arg(long, value_name = "PATH@{ARG|+TYPE}[=held|released]")]
+    /// Check guard destruction or rollback of a borrowed scalar. Repeatable.
+    ///
+    /// ARG selects an owned Drop argument (numbered from 1), +TYPE selects direct
+    /// guard acquisitions. Optionally require held or released on every Pending.
+    /// With ARG=rollback, check that an async &mut scalar retains its original
+    /// value at Pending, cancellation and unwind. Only Ready may commit.
+    #[arg(long, value_name = "PATH@{ARG|+TYPE}[=held|released] | PATH@ARG=rollback")]
     check_custody: Vec<custody::Request>,
 
     /// Also check the root crate with Rust's ordinary macro erasure, before compiling.

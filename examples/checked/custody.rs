@@ -1,5 +1,6 @@
 //! Verus checks the result and the destructor body. --check-custody checks
-//! *when* rustc invokes the destructor, including paths with no result.
+//! *when* rustc invokes the destructor and what a caller can observe through
+//! a selected scalar borrow on paths that return no result.
 use std::future::{Future, poll_fn};
 use std::task::{Context, Poll, Waker};
 use vstd::prelude::*;
@@ -64,6 +65,24 @@ fn repeated(drops: &mut u8, n: u8) {
     }
 }
 
+// The same postcondition holds with or without the restore. Only a
+// cancellation or an unwind during the second await exposes a torn update.
+async fn publish<F: Future<Output = ()>>(cell: &mut u16, next: u16, a: F, b: F) -> (prior: u16)
+    ensures
+        prior == *old(cell),
+        *final(cell) == next,
+{
+    let snapshot = *cell;
+    a.await ;
+    *cell = next;
+    if !cfg!(negative) {
+        *cell = snapshot;
+    }
+    b.await ;
+    *cell = next;
+    snapshot
+}
+
 async fn unlock<F: Future<Output = ()>>(permit: Permit<'_>, wait: F) {
     {
         let _guard = permit;
@@ -87,15 +106,9 @@ fn pause(unwind: bool) -> impl Future<Output = ()> {
     })
 }
 
-fn drive(n: u8, polls: usize, fail_at: usize) {
-    let mut drops = 0;
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let mut task = std::pin::pin!(double(
-            Permit { drops: &mut drops },
-            n,
-            pause(fail_at == 1),
-            pause(fail_at == 2),
-        ));
+fn advance<F: Future>(future: F, polls: usize) -> std::thread::Result<Option<F::Output>> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let mut task = std::pin::pin!(future);
         let mut cx = Context::from_waker(Waker::noop());
         for _ in 0..polls {
             if let Poll::Ready(value) = task.as_mut().poll(&mut cx) {
@@ -103,7 +116,15 @@ fn drive(n: u8, polls: usize, fail_at: usize) {
             }
         }
         None // drop while pending (or unpolled)
-    }));
+    }))
+}
+
+fn drive(n: u8, polls: usize, fail_at: usize) {
+    let mut drops = 0;
+    let result = advance(
+        double(Permit { drops: &mut drops }, n, pause(fail_at == 1), pause(fail_at == 2)),
+        polls,
+    );
     assert_eq!(drops, 1);
     if fail_at != 0 {
         assert!(result.is_err());
@@ -115,23 +136,18 @@ fn drive(n: u8, polls: usize, fail_at: usize) {
 
 fn drive_nested(polls: usize, fail_at: usize) {
     let (mut outer, mut inner) = (0, 0);
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let mut task = std::pin::pin!(nested(
-            &mut outer,
-            &mut inner,
-            pause(fail_at == 1),
-            pause(fail_at == 2)
-        ));
-        let mut cx = Context::from_waker(Waker::noop());
-        for _ in 0..polls {
-            if task.as_mut().poll(&mut cx).is_ready() {
-                break;
-            }
-        }
-    }));
+    let result =
+        advance(nested(&mut outer, &mut inner, pause(fail_at == 1), pause(fail_at == 2)), polls);
     assert_eq!(result.is_err(), fail_at != 0);
     assert_eq!(outer, u8::from(polls != 0));
     assert_eq!(inner, u8::from(polls >= 3 && fail_at != 1));
+
+    let mut cell = 57;
+    let result = advance(publish(&mut cell, 88, pause(fail_at == 1), pause(fail_at == 2)), polls);
+    assert_eq!(result.is_err(), fail_at != 0);
+    let ready = polls == 5 && fail_at == 0;
+    assert_eq!(result.ok().flatten(), ready.then_some(57));
+    assert_eq!(cell, if ready { 88 } else { 57 }, "torn update after cancellation");
 }
 
 fn main() {
@@ -171,6 +187,12 @@ fn leak(permit: Permit<'_>, decoy: Permit<'_>) {
 fn leak_inner(a: &mut u8, b: &mut u8) {
     let _outer = Permit { drops: a };
     std::mem::forget(acquire(b));
+}
+
+#[cfg(negative)]
+async fn escape<F: Future<Output = ()>>(cell: &mut u16, write: fn(&mut u16), wait: F) {
+    write(cell);
+    wait.await;
 }
 
 #[cfg(negative)]

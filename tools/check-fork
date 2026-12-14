@@ -20,7 +20,7 @@ reject() {
 file="$here/custody.rs"
 "$verus" --no-cheating --compile "$file" -o "$scratch/custody" \
     --check-plain --check-custody scoped@1 --check-custody double@1=held --check-custody unlock@1=released \
-    --check-custody nested@+Permit=held --check-custody repeated@+Permit
+    --check-custody nested@+Permit=held --check-custody repeated@+Permit --check-custody publish@1=rollback
 "$scratch/custody"
 reject 'still held at suspension' "$file" --check-custody double@1=released
 reject 'dropped before suspension' "$file" --check-custody unlock@1=held
@@ -28,6 +28,16 @@ reject 'untracked transfer' "$file" --check-custody leak@1
 reject 'untracked transfer' "$file" --check-custody replace@1
 reject 'untracked transfer' "$file" --check-custody leak_inner@+Permit
 reject 'no reachable destruction' "$file" --check-custody nested@+Unknown
+# Dropping this future mid-update is observable, but the ordinary return
+# postcondition is still true. Require all three legs of this control.
+"$verus" --no-cheating --cfg negative --compile "$file" -o "$scratch/torn"
+if "$scratch/torn" >"$scratch/log" 2>&1 || ! grep -Fq 'torn update after cancellation' "$scratch/log"; then
+    cat "$scratch/log" >&2
+    echo 'expected cancellation to expose the tentative write' >&2
+    exit 1
+fi
+reject 'rollback not established' "$file" --check-custody publish@1=rollback
+reject 'untracked access to rollback borrow' "$file" --check-custody escape@1=rollback
 
 file="$here/translation.rs"
 "$verus" --no-cheating --compile "$file" -o "$scratch/translation" \
