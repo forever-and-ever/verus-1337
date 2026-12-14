@@ -77,6 +77,10 @@ pub fn target_profile_dir() -> std::path::PathBuf {
 
 /// The directory with the Verus build artifacts (`target-verus/<profile>`).
 pub fn verus_target_profile_dir() -> std::path::PathBuf {
+    // Match the driver's explicit artifact root even with an out-of-tree Cargo target.
+    if let Some(root) = std::env::var_os("VERUS_ROOT") {
+        return std::env::current_dir().unwrap().join(root);
+    }
     let profile_dir = target_profile_dir();
     let profile = profile_dir.file_name().unwrap();
     profile_dir
