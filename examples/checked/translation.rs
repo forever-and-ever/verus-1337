@@ -50,6 +50,18 @@ fn select(bytes: [u8; 32], index: usize) -> (out: u8)
     bytes[index]
 }
 
+fn divrem(n: usize, d: usize) -> (pair: (usize, usize))
+    requires
+        d > 0,
+    ensures
+        pair.0 == n / d,
+        pair.1 == n % d,
+{
+    let q = n / d;
+    let r = n % d;
+    (q, r)
+}
+
 fn selected(mask: u64, index: u8) -> bool
     requires
         index < 64,
@@ -64,6 +76,9 @@ fn main() {
             let gap = u16::from(a.abs_diff(b));
             assert_eq!(distance(a, b, false), gap);
             assert_eq!(distance(a, b, true), gap * 2);
+            if b != 0 {
+                assert_eq!(divrem(a.into(), b.into()), ((a / b).into(), (a % b).into()));
+            }
             let (x, y) = (a as i8, b as i8);
             if y != 0 && y != -1 {
                 assert_eq!(i16::from(remainder(x, y)), i16::from(x) % i16::from(y));
@@ -84,8 +99,7 @@ fn main() {
     }
 }
 
-// Fault injection: change only the executable. Neither proof is allowed
-// to certify its deliberately mismatched executable.
+// Fault injection: keep the proof, change only the executable.
 #[cfg(negative)]
 verus! {
 
@@ -124,6 +138,23 @@ fn plain_drift(a: [u8; 32], i: usize) -> (r: u8)
     } else {
         a[1]
     }
+}
+
+fn wrong_second(n: usize, d: usize) -> (pair: (usize, usize))
+    requires
+        d > 0,
+    ensures
+        pair.0 == n / d,
+        pair.1 == n % d,
+{
+    (
+        n / d,
+        if cfg!(verus_keep_ghost_body) {
+            n % d
+        } else {
+            n / d
+        },
+    )
 }
 
 fn vacuous(x: u8) -> u8

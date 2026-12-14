@@ -3,15 +3,15 @@
 //! loop unrolling. The success edge of a Rust assert is taken only after
 //! proving its predicate, so unwinding cannot mask an inequivalent result.
 
-use super::{Check, Input, Model, RESULT, Scalar, assertion, assign, block, branch, input, var};
+use super::{Check, Input, Model, Scalar, assertion, assign, block, branch, input, result, var};
 use air::ast::{BinaryOp as Bin, Decl, Expr, ExprX, Ident, Stmt, UnaryOp as Un};
 use air::ast_util::{
     ident_var, mk_and, mk_bit_vec, mk_const_bool, mk_eq, mk_false, mk_implies, mk_ite, mk_not,
-    mk_or, mk_true, mk_xor, str_var,
+    mk_or, mk_true, mk_xor,
 };
 use rustc_middle::mir::{
-    BasicBlock, BinOp, Body, CastKind, Local, Operand, Place, PlaceElem, RETURN_PLACE, Rvalue,
-    START_BLOCK, StatementKind, TerminatorKind, UnOp, traversal,
+    AggregateKind, BasicBlock, BinOp, Body, CastKind, Local, Operand, Place, PlaceElem,
+    RETURN_PLACE, Rvalue, START_BLOCK, StatementKind, TerminatorKind, UnOp, traversal,
 };
 use rustc_middle::ty::consts::ConstExt;
 use rustc_middle::ty::{Ty, TyCtxt, TyKind};
@@ -248,6 +248,18 @@ impl<'tcx> Encoder<'tcx> {
 
     fn assignment(&mut self, dest: Place<'tcx>, value: &Rvalue<'tcx>) -> Check<Stmt> {
         let expr = match value {
+            Rvalue::Aggregate(kind, args) if matches!(**kind, AggregateKind::Tuple) => {
+                let dst = dest.as_local().ok_or("expected a flat tuple in MIR")?;
+                let mut parts = Vec::new();
+                for (i, op) in args.iter().enumerate() {
+                    // Sequential field writes must simulate one aggregate assignment.
+                    if op.place().is_some_and(|p| p.local == dst) {
+                        return Err("overlapping tuple assignment".into());
+                    }
+                    parts.push(assign(field(dst, i), self.operand(op)?));
+                }
+                return Ok(block(parts));
+            }
             Rvalue::Use(op, _) => self.operand(op)?,
             Rvalue::Cast(CastKind::IntToInt, op, ty) => {
                 self.typ(op)?.cast(&self.operand(op)?, Scalar::rust(self.tcx, *ty)?.width()?)
@@ -328,7 +340,16 @@ impl<'tcx> Encoder<'tcx> {
             }
             TerminatorKind::Return => Ok(assertion(
                 "SST and executable MIR return different values",
-                mk_eq(&str_var(RESULT), &ident_var(&local(RETURN_PLACE))),
+                match self.body.return_ty().kind() {
+                    TyKind::Tuple(fields) => mk_and(
+                        &(0..fields.len())
+                            .map(|i| {
+                                mk_eq(&ident_var(&result(i)), &ident_var(&field(RETURN_PLACE, i)))
+                            })
+                            .collect::<Vec<_>>(),
+                    ),
+                    _ => mk_eq(&ident_var(&result(0)), &ident_var(&local(RETURN_PLACE))),
+                },
             )),
             TerminatorKind::Unreachable => Ok(assertion("reached unreachable MIR", mk_false())),
             _ => Err("unsupported MIR control flow (expected loop-free scalar code)".into()),
@@ -344,14 +365,19 @@ pub(super) fn encode<'tcx>(
 ) -> Check<Stmt> {
     let mut encoder = Encoder { tcx, body, bounds: Vec::new() };
     let mut program = vec![];
-    if body.arg_count != model.inputs.len() || Scalar::rust(tcx, body.return_ty())? != model.output
-    {
+    let output = match body.return_ty().kind() {
+        TyKind::Tuple(fields) if fields.len() >= 2 => {
+            fields.iter().map(|ty| Scalar::rust(tcx, ty)).collect::<Check<Vec<_>>>()?
+        }
+        _ => vec![Scalar::rust(tcx, body.return_ty())?],
+    };
+    if body.arg_count != model.inputs.len() || output != model.output {
         return Err("function signature changed after erasure".into());
     }
     for (id, decl) in body.local_decls.iter_enumerated() {
         match decl.ty.kind() {
             TyKind::Array(..) if (1..=body.arg_count).contains(&id.index()) => {}
-            TyKind::Tuple(fields) if fields.len() == 2 && fields[1].is_bool() => {
+            TyKind::Tuple(fields) if fields.len() >= 2 => {
                 for (i, ty) in fields.iter().enumerate() {
                     decls.push(var(field(id, i), Scalar::rust(tcx, ty)?));
                 }

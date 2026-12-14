@@ -1,12 +1,12 @@
 //! The reference side uses Verus's own bit-vector lowering, before polymorphic
 //! boxing. An assert or proof-only assume is not a premise of equivalence.
 
-use super::{Check, Input, Model, RESULT, Scalar, assertion, assign, block, branch, input, var};
+use super::{Check, Input, Model, Scalar, assertion, assign, block, branch, input, result, var};
 use air::ast::{DeclX, Expr, Stmt, StmtX};
 use air::ast_util::{ident_var, mk_and, mk_false};
 use std::collections::HashSet;
 use std::sync::Arc;
-use vir::ast::{ArchWordBits, IntRange, Mode, Primitive, Typ, TypX};
+use vir::ast::{ArchWordBits, Dt, IntRange, Mode, Primitive, SpannedTyped, Typ, TypX};
 use vir::bitvector_to_air::MachineEncoder;
 use vir::context::Ctx;
 use vir::def::suffix_local_unique_id as name;
@@ -18,7 +18,27 @@ struct Encoder<'a> {
     ctx: &'a Ctx,
     word_bits: u32,
     machine: MachineEncoder,
-    output: &'a Typ,
+    output: &'a [Typ],
+}
+
+// Project only constructors, distributing the projection through lets and
+// conditionals. Preserve binding scopes and use the *named* positional field.
+fn component(exp: &Exp, types: &[Typ], index: usize) -> Check<Exp> {
+    let project = |x| component(x, types, index);
+    let node = match &exp.x {
+        ExpX::Ctor(Dt::Tuple(n), _, fields) if *n == types.len() && *n == fields.len() => {
+            let field = vir::def::positional_field_ident(index);
+            return fields
+                .iter()
+                .find(|f| f.name == field)
+                .map(|f| f.a.clone())
+                .ok_or("missing tuple field in SST".into());
+        }
+        ExpX::Bind(bnd, x) => ExpX::Bind(bnd.clone(), project(x)?),
+        ExpX::If(c, a, b) => ExpX::If(c.clone(), project(a)?, project(b)?),
+        _ => return Err("expected a flat tuple constructor in SST".into()),
+    };
+    Ok(SpannedTyped::new(&exp.span, &types[index], node))
 }
 
 impl Encoder<'_> {
@@ -73,13 +93,26 @@ impl Encoder<'_> {
             }
             StmX::Return { ret_exp, .. } => {
                 let [value] = ret_exp.as_slice() else {
-                    return Err("expected one scalar return".into());
+                    return Err("expected one return value".into());
                 };
-                Ok(block(vec![
-                    self.store(Arc::new(RESULT.into()), self.output, value)?,
-                    Arc::new(StmtX::Break(Arc::new(EXIT.into()))),
-                ]))
+                let mut out = Vec::new();
+                for (i, typ) in self.output.iter().enumerate() {
+                    let x = if self.output.len() == 1 {
+                        value.clone()
+                    } else {
+                        component(value, self.output, i)?
+                    };
+                    out.push(self.store(result(i), typ, &x)?);
+                }
+                out.push(Arc::new(StmtX::Break(Arc::new(EXIT.into()))));
+                Ok(block(out))
             }
+            // Proof-only calls cannot mutate these scalar exec locals. Do not
+            // assume a lemma's postcondition or import its broadcast group.
+            StmX::Call { mode: Mode::Proof, dest, body: None, .. } if dest.is_empty() => {
+                Ok(block(vec![]))
+            }
+            StmX::Fuel(..) => Ok(block(vec![])),
             StmX::Assign { lhs, rhs } => {
                 let dest = match &lhs.dest.x {
                     ExpX::Loc(inner) => inner,
@@ -109,19 +142,28 @@ pub(super) fn encode(ctx: &Ctx, word_bits: u32, func: &FunctionSst) -> Check<Mod
     }
     let f = &func.x;
     let [ret] = f.inner_ret.as_slice() else {
-        return Err("expected one scalar output".into());
+        return Err("expected one return value".into());
     };
     if f.mode != Mode::Exec || !f.typ_params.is_empty() || f.attrs.is_async || f.has.is_recursive {
         return Err("expected a monomorphic, nonrecursive exec function".into());
     }
     let code = f.exec_proof_check.as_ref().ok_or("missing verification body")?;
+    let components = match &*ret.x.typ {
+        TypX::Datatype(Dt::Tuple(n), fields, _) if *n >= 2 && *n == fields.len() => {
+            fields.as_slice()
+        }
+        _ => std::slice::from_ref(&ret.x.typ),
+    };
     let mut encoder =
-        Encoder { ctx, word_bits, machine: MachineEncoder::new(word_bits), output: &ret.x.typ };
-    let output = encoder.scalar(&ret.x.typ)?;
-    let mut decls = vec![var(Arc::new(RESULT.into()), output)];
+        Encoder { ctx, word_bits, machine: MachineEncoder::new(word_bits), output: components };
+    let output: Vec<_> = components.iter().map(|t| encoder.scalar(t)).collect::<Check<_>>()?;
+    let mut decls: Vec<_> = output.iter().enumerate().map(|(i, &ty)| var(result(i), ty)).collect();
     let mut inputs = vec![];
     let mut init = vec![];
     for d in code.local_decls.iter() {
+        if matches!(d.kind, LocalDeclKind::Return) {
+            continue; // The return expressions write the component registers directly.
+        }
         if matches!(d.kind, LocalDeclKind::Param { mutable: false })
             && matches!(encoder.input(&d.typ)?, Input::Array { .. })
         {

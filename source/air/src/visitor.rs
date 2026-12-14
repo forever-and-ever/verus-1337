@@ -125,6 +125,27 @@ pub(crate) fn map_expr_visitor<F: FnMut(&Expr) -> Expr>(expr: &Expr, f: &mut F) 
     }
 }
 
+/// Bottom-up rewrite across the entire statement tree, including all branches.
+pub fn rewrite_exprs<F: FnMut(&Expr) -> Expr>(stmt: &Stmt, f: &mut F) -> Stmt {
+    let node = match &**stmt {
+        StmtX::DeadEnd(s) => StmtX::DeadEnd(rewrite_exprs(s, f)),
+        StmtX::Breakable(id, s) => StmtX::Breakable(id.clone(), rewrite_exprs(s, f)),
+        StmtX::Block(ss) => {
+            StmtX::Block(Arc::new(ss.iter().map(|s| rewrite_exprs(s, f)).collect()))
+        }
+        StmtX::Switch(ss) => {
+            StmtX::Switch(Arc::new(ss.iter().map(|s| rewrite_exprs(s, f)).collect()))
+        }
+        StmtX::Assume(e) => StmtX::Assume(map_expr_visitor(e, f)),
+        StmtX::Assert(id, msg, filter, e) => {
+            StmtX::Assert(id.clone(), msg.clone(), filter.clone(), map_expr_visitor(e, f))
+        }
+        StmtX::Assign(x, e) => StmtX::Assign(x.clone(), map_expr_visitor(e, f)),
+        StmtX::Snapshot(_) | StmtX::Havoc(_) | StmtX::Break(_) => return stmt.clone(),
+    };
+    Arc::new(node)
+}
+
 pub(crate) fn map_stmt_expr_visitor<F: FnMut(&Expr) -> Expr>(stmt: &Stmt, f: &mut F) -> Stmt {
     match &**stmt {
         StmtX::Assume(e) => {

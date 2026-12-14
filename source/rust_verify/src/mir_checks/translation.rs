@@ -10,7 +10,7 @@ mod proof;
 
 use crate::config::ArgsX;
 use crate::verifier::Verifier;
-use air::ast::{Decl, DeclX, Expr, Ident, QueryX, Stmt, StmtX, Typ};
+use air::ast::{BinaryOp, Decl, DeclX, Expr, ExprX, Ident, Query, QueryX, Stmt, StmtX, Typ};
 use air::ast_util::{bool_typ, bv_typ, mk_not};
 use air::context::{Context, SmtSolver, ValidityResult};
 use air::messages::{AirMessageInterface, MessageInterface, MessageLevel, Reporter};
@@ -19,7 +19,7 @@ use rustc_middle::ty::TyCtxt;
 use rustc_span::def_id::DefId;
 use std::any::Any;
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use vir::ast::Fun;
@@ -86,8 +86,8 @@ impl Subjects {
         let executable = executable::encode(tcx, tcx.optimized_mir(id), model, &mut decls)?;
         let message = Arc::new(AirMessageInterface {});
         let local = Arc::new(decls);
-        let check = |assertion: Stmt| {
-            let query = Arc::new(QueryX { local: local.clone(), assertion });
+        let query = |assertion: Stmt| Arc::new(QueryX { local: local.clone(), assertion });
+        let check = |query: Query| {
             let mut ctx = Context::new(message.clone(), args.solver);
             ctx.require_decision();
             // Neither the bit-vector operations nor immutable array selectors
@@ -124,18 +124,60 @@ impl Subjects {
         if let Some(pre) = &model.pre {
             let mut witness = program.clone();
             witness.push(assertion("inhabited domain", mk_not(pre)));
-            if check(block(witness))?.is_none() {
+            if check(query(block(witness)))?.is_none() {
                 return Err("empty input domain".into());
             }
             program.push(Arc::new(StmtX::Assume(pre.clone())));
         }
         program.push(model.body.clone());
         program.push(executable);
-        match check(block(program))? {
+        let exact = query(block(program));
+        if let Some(stronger) = abstract_words(&exact, subject.word_bits)
+            && let Ok(None) = check(stronger)
+        {
+            return Ok(());
+        }
+        match check(exact)? {
             Some(why) => Err(why),
             None => Ok(()),
         }
     }
+}
+
+/// Multiplication/division at full word width can exhaust a solver even
+/// when both sides perform exactly the same operations. Try proving the
+/// relation for *every* interpretation of each operator first. The actual
+/// operator is one such interpretation. AIR checks the word signatures; a
+/// width mismatch or a spurious counterexample falls back to the exact query.
+/// Never use this generalization to establish an inhabited input domain.
+fn abstract_words(query: &Query, bits: u32) -> Option<Query> {
+    let mut names = BTreeSet::new();
+    let mut symbolic_divisor = false;
+    let assertion = air::rewrite_exprs(&query.assertion, &mut |expr| {
+        let ExprX::Binary(op, x, y) = &**expr else { return expr.clone() };
+        let name = match op {
+            BinaryOp::BitMul => "check%mul",
+            BinaryOp::BitUDiv => "check%udiv",
+            BinaryOp::BitURem => "check%urem",
+            BinaryOp::BitSDiv => "check%sdiv",
+            BinaryOp::BitSRem => "check%srem",
+            _ => return expr.clone(),
+        };
+        if *op != BinaryOp::BitMul && !matches!(&**y, ExprX::Const(_)) {
+            symbolic_divisor = true;
+        }
+        names.insert(name);
+        Arc::new(ExprX::Apply(Arc::new(name.into()), Arc::new(vec![x.clone(), y.clone()])))
+    });
+    if !symbolic_divisor {
+        return None;
+    }
+    let mut local = query.local.as_ref().clone();
+    let domain = Arc::new(vec![bv_typ(bits); 2]);
+    for name in names {
+        local.push(Arc::new(DeclX::Fun(Arc::new(name.into()), domain.clone(), bv_typ(bits))));
+    }
+    Some(Arc::new(QueryX { local: Arc::new(local), assertion }))
 }
 
 struct Inputs {
@@ -187,14 +229,17 @@ enum Input {
 
 struct Model {
     inputs: Vec<Input>,
-    output: Scalar,
+    // A scalar has one component. Flat tuples have at least two.
+    output: Vec<Scalar>,
     decls: Vec<Decl>,
     init: Vec<Stmt>,
     pre: Option<Expr>,
     body: Stmt,
 }
 
-const RESULT: &str = "check%output";
+fn result(field: usize) -> Ident {
+    Arc::new(format!("check%output{field}"))
+}
 
 fn input(n: usize) -> Ident {
     Arc::new(format!("check%arg{n}"))
