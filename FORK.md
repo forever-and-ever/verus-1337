@@ -161,6 +161,11 @@ cover process abort or require callers to drop rather than leak a future.
   entries, and mutable slice splits. A false `take_if` predicate can still
   mutate its argument. [`get_two_mut`](source/vstd/slice.rs) proves a frame
   for two disjoint updates in caller order.
+- [Borrowed keys](source/vstd/hash_map.rs): `broadcast use group_key_view;`
+  proves that inserting a `String` and querying or removing it by `&str` use
+  the same key. `key_view` projects only the keys of a standard `HashMap`;
+  the values need no `View`. These lemmas use the existing map invariant,
+  hasher and borrowing contracts. [Round trip](examples/checked/borrows.rs).
 - [AVX2](source/vstd/avx2.rs): 16 x86-64 stdarch intrinsics with byte-lane
   contracts and a runtime feature check. The [examples](examples/checked/avx2.rs)
   prove vector pipelines and compare the executable lane definitions against

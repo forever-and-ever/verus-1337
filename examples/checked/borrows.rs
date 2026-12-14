@@ -1,9 +1,11 @@
 //! Actual standard-library calls. The proof follows the returned references
 //! back to the parent slice, entry or option when the borrows end.
 use std::collections::HashMap;
+#[cfg(verus_keep_ghost)]
+use vstd::hash_map::{group_key_view, key_view};
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
-use vstd::std_specs::hash::hash_map_wf;
+use vstd::std_specs::hash::{hash_map_inv, hash_map_wf};
 
 verus! {
 
@@ -101,6 +103,30 @@ fn record(map: &mut HashMap<u8, u16>, key: u8, value: u16) -> (observed: u16)
     core::mem::replace(slot, 42)
 }
 
+// No View, DeepView or equality bound on the value.
+fn roundtrip<T>(m: &mut HashMap<String, T>, k: String, q: &str, value: T) -> (out: Option<T>)
+    requires
+        hash_map_inv(old(m)),
+        k@ == q@,
+    ensures
+        hash_map_inv(final(m)),
+        out == key_view(old(m)).get(q@),
+        key_view(final(m)) == key_view(old(m)).remove(q@),
+{
+    broadcast use group_key_view;
+
+    let previous = m.insert(k, value);
+    let present = m.contains_key(q);
+    assert(present);
+    let found = m.get(q);
+    assert(found is Some && *found->Some_0 == value);
+    let actual = m.remove(q);
+    assert(actual == Some(value));
+    let remains = m.contains_key(q);
+    assert(!remains);
+    previous
+}
+
 fn init() -> (u32, u32, u32, u32) {
     let mut slot = None;
     let v = slot.get_or_insert_with(
@@ -142,6 +168,10 @@ fn init() -> (u32, u32, u32, u32) {
 } // verus!
 fn main() {
     assert_eq!(init(), (9, 0, 2, 5));
+    let mut names = HashMap::from([("β".to_string(), 11), ("β ".to_string(), 7)]);
+    assert_eq!(roundtrip(&mut names, "β".to_string(), "β", 13), Some(11));
+    assert_eq!(roundtrip(&mut names, "β".to_string(), "β", 17), None);
+    assert_eq!(names["β "], 7);
     for len in 0..=8 {
         for i in 0..=len {
             for j in 0..=len {
@@ -182,12 +212,19 @@ fn main() {
             let removed = stamp(&mut slot, 5, take);
             assert_eq!(
                 (removed, slot),
-                if take { (source.map(|_| 5), None) } else { (None, source.map(|_| 5)) }
+                if take {
+                    (source.map(|_| 5), None)
+                } else {
+                    (None, source.map(|_| 5))
+                }
             );
         }
         let (mut live, mut staged) = (Some(1), source);
         let previous = handoff(&mut live, &mut staged);
-        assert_eq!((previous, live, staged), (source.map(|_| 1), source.or(Some(1)), None));
+        assert_eq!(
+            (previous, live, staged),
+            (source.map(|_| 1), source.or(Some(1)), None)
+        );
     }
     let mut map = HashMap::new();
     assert_eq!(record(&mut map, 3, 9), 3);

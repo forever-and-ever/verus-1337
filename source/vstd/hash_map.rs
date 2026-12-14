@@ -10,9 +10,16 @@ use super::std_specs::borrow::BorrowSpec;
 #[cfg(verus_keep_ghost)]
 use super::std_specs::cmp::PartialEqSpec;
 #[cfg(verus_keep_ghost)]
-use super::std_specs::hash::{hash_map_inv, obeys_key_model};
+use super::std_specs::hash::{
+    builds_valid_hashers, hash_map_contains_key_ensures, hash_map_get_ensures,
+    hash_map_insert_ensures, hash_map_inv, hash_map_remove_ensures, obeys_key_model,
+};
 #[cfg(verus_keep_ghost)]
 use super::std_specs::iter::IteratorSpec;
+#[cfg(verus_keep_ghost)]
+use core::alloc::Allocator;
+#[cfg(verus_keep_ghost)]
+use core::hash::BuildHasher;
 #[allow(unused_imports)]
 use core::hash::Hash;
 use std::collections::HashMap;
@@ -29,6 +36,202 @@ broadcast use {
     crate::std_specs::hash::group_hash_axioms,
     crate::std_specs::borrow::group_borrow_axioms,
 };
+
+pub broadcast proof fn lemma_string_view_eq()
+    ensures
+        #[trigger] obeys_view_eq::<String>(),
+{
+    reveal(obeys_view_eq);
+}
+
+/// Project the keys of a standard hash map without projecting its values.
+/// No wrapper or `View` implementation for `V` is needed. For a map satisfying
+/// `hash_map_inv`, `obeys_view_eq` makes this a one-to-one change of keys.
+pub open spec fn key_view<K: View + Eq + Hash, V, S, A: Allocator>(m: &HashMap<K, V, S, A>) -> Map<
+    K::V,
+    V,
+> {
+    Map::new(
+        m@.dom().map(|s: K| s@),
+        |key: K::V| m@[choose|s: K| #[trigger] m@.contains_key(s) && s@ == key],
+    )
+}
+
+pub broadcast proof fn lemma_key_view<K: View + Eq + Hash, V, S, A: Allocator>(
+    m: &HashMap<K, V, S, A>,
+)
+    requires
+        hash_map_inv(m),
+        obeys_view_eq::<K>(),
+    ensures
+        (#[trigger] key_view(m)).len() == m@.len(),
+        forall|s: K| #[trigger]
+            m@.contains_key(s) ==> key_view(m).contains_key(s@) && key_view(m)[s@] == m@[s],
+        forall|s: K::V| #[trigger]
+            key_view(m).contains_key(s) ==> exists|k: K| #[trigger] m@.contains_key(k) && k@ == s,
+{
+    reveal(obeys_view_eq);
+    broadcast use crate::set::Set::lemma_map_contains;
+
+    assert(m@.dom().injective_on(|k: K| k@));
+    crate::set_lib::lemma_map_size(m@.dom(), m@.dom().map(|k: K| k@), |k: K| k@);
+    assert forall|s: K| #[trigger] m@.contains_key(s) implies key_view(m).contains_key(s@)
+        && key_view(m)[s@] == m@[s] by {
+        let equal = choose|k: K| #[trigger] m@.contains_key(k) && k@ == s@;
+        assert(equal == s);
+    }
+}
+
+pub broadcast proof fn lemma_insert_view<K: View + Eq + Hash, V, S: BuildHasher, A: Allocator>(
+    m: &HashMap<K, V, S, A>,
+    next: &HashMap<K, V, S, A>,
+    k: K,
+    v: V,
+    prev: Option<V>,
+)
+    requires
+        hash_map_inv(m),
+        obeys_key_model::<K>(),
+        obeys_view_eq::<K>(),
+        builds_valid_hashers::<S>(),
+        #[trigger] hash_map_insert_ensures(m, next, k, v, prev),
+    ensures
+        key_view(next) == key_view(m).insert(k@, v),
+        prev == key_view(m).get(k@),
+{
+    reveal(obeys_view_eq);
+    lemma_key_view(m);
+    lemma_key_view(next);
+    let winner = match prev {
+        Some(old_v) => choose|s: K|
+            {
+                &&& #[trigger] m@.contains_key(s)
+                &&& k.eq_spec(&s)
+                &&& old_v == m@[s]
+                &&& next@ == m@.insert(s, v)
+            },
+        None => k,
+    };
+    assert(winner@ == k@);
+    assert(next@.contains_key(winner));
+    assert_maps_equal!(key_view(next), key_view(m).insert(k@, v), view => {
+        if view != k@ {
+            if key_view(next).contains_key(view) {
+                let s = choose|s: K| #[trigger] next@.contains_key(s) && s@ == view;
+                assert(m@.contains_key(s));
+            }
+            if key_view(m).contains_key(view) {
+                let s = choose|s: K| #[trigger] m@.contains_key(s) && s@ == view;
+                assert(next@.contains_key(s));
+            }
+        }
+    });
+}
+
+pub broadcast proof fn lemma_get_str<V, S: BuildHasher, A: Allocator>(
+    m: &HashMap<String, V, S, A>,
+    k: &str,
+    r: Option<&V>,
+)
+    requires
+        builds_valid_hashers::<S>(),
+        hash_map_inv(m),
+        #[trigger] hash_map_get_ensures(m, k, r),
+    ensures
+        match r {
+            Some(v) => key_view(m).contains_key(k@) && *v == key_view(m)[k@],
+            None => !key_view(m).contains_key(k@),
+        },
+{
+    broadcast use lemma_string_view_eq;
+
+    lemma_key_view(m);
+    match r {
+        Some(v) => {
+            let stored = choose|s: String|
+                {
+                    &&& #[trigger] m@.contains_key(s)
+                    &&& k.eq_spec(<String as BorrowSpec<str>>::borrow_spec(&s))
+                    &&& m@[s] == *v
+                };
+            assert(stored@ == k@);
+        },
+        None => {
+            if key_view(m).contains_key(k@) {
+                let s = choose|s: String| #[trigger] m@.contains_key(s) && s@ == k@;
+                assert(k.eq_spec(<String as BorrowSpec<str>>::borrow_spec(&s)));
+            }
+        },
+    }
+}
+
+pub broadcast proof fn lemma_contains_str<V, S: BuildHasher, A: Allocator>(
+    m: &HashMap<String, V, S, A>,
+    k: &str,
+    found: bool,
+)
+    requires
+        builds_valid_hashers::<S>(),
+        hash_map_inv(m),
+        #[trigger] hash_map_contains_key_ensures(m, k, found),
+    ensures
+        found == key_view(m).contains_key(k@),
+{
+    broadcast use lemma_string_view_eq;
+
+    lemma_key_view(m);
+    if key_view(m).contains_key(k@) {
+        let s = choose|s: String| #[trigger] m@.contains_key(s) && s@ == k@;
+        assert(k.eq_spec(<String as BorrowSpec<str>>::borrow_spec(&s)));
+    }
+}
+
+pub broadcast proof fn lemma_remove_str<V, S: BuildHasher, A: Allocator>(
+    m: &HashMap<String, V, S, A>,
+    next: &HashMap<String, V, S, A>,
+    k: &str,
+    prev: Option<V>,
+)
+    requires
+        builds_valid_hashers::<S>(),
+        hash_map_inv(m),
+        #[trigger] hash_map_remove_ensures(m, next, k, prev),
+    ensures
+        key_view(next) == key_view(m).remove(k@),
+        prev == key_view(m).get(k@),
+{
+    broadcast use lemma_string_view_eq;
+
+    lemma_key_view(m);
+    lemma_key_view(next);
+    if prev is None && key_view(m).contains_key(k@) {
+        let s = choose|s: String| #[trigger] m@.contains_key(s) && s@ == k@;
+        assert(k.eq_spec(<String as BorrowSpec<str>>::borrow_spec(&s)));
+    }
+    assert_maps_equal!(key_view(next), key_view(m).remove(k@), view => {
+        if key_view(next).contains_key(view) {
+            let s = choose|s: String| #[trigger] next@.contains_key(s) && s@ == view;
+            assert(view != k@);
+        }
+        if key_view(m).contains_key(view) && view != k@ {
+            let s = choose|s: String| #[trigger] m@.contains_key(s) && s@ == view;
+            assert(next@.contains_key(s));
+        }
+    });
+}
+
+/// Import locally for owned inserts and borrowed `str` lookups, membership and
+/// removal on `HashMap<String, V>`. Requires the ordinary hash map invariant
+/// and a valid hasher. The key projection and insert rules also apply to any
+/// key type whose view captures equality.
+pub broadcast group group_key_view {
+    lemma_string_view_eq,
+    lemma_key_view,
+    lemma_insert_view,
+    lemma_get_str,
+    lemma_contains_str,
+    lemma_remove_str,
+}
 
 /// `HashMapWithView` is a verified wrapper around `std::collections::HashMap` with `View` implemented for the type `vstd::map::Map<<Key as View>::V, Value>`.
 ///
@@ -51,10 +254,7 @@ impl<Key, Value> View for HashMapWithView<Key, Value> where Key: View + Eq + Has
     type V = Map<<Key as View>::V, Value>;
 
     closed spec fn view(&self) -> Self::V {
-        Map::new(
-            self.m@.dom().map(|k: Key| k@),
-            |view: Key::V| self.m@[choose|k: Key| #[trigger] self.m@.contains_key(k) && k@ == view],
-        )
+        key_view(&self.m)
     }
 }
 
@@ -76,16 +276,7 @@ impl<Key, Value> HashMapWithView<Key, Value> where Key: View + Eq + Hash {
                 self@.contains_key(view) ==> exists|k: Key| #[trigger]
                     self.m@.contains_key(k) && k@ == view,
     {
-        reveal(obeys_view_eq);
-        broadcast use {crate::map::group_map_lemmas, crate::set::group_set_lemmas};
-
-        assert(self.m@.dom().injective_on(|k: Key| k@));
-        crate::set_lib::lemma_map_size(self.m@.dom(), self.m@.dom().map(|k: Key| k@), |k: Key| k@);
-        assert forall|k: Key| #[trigger] self.m@.contains_key(k) implies self@.contains_key(k@)
-            && self@[k@] == self.m@[k] by {
-            let other = choose|other: Key| #[trigger] self.m@.contains_key(other) && other@ == k@;
-            assert(other == k);
-        }
+        lemma_key_view(&self.m);
     }
 
     /// Creates an empty `HashMapWithView` with a capacity of 0.
@@ -176,47 +367,9 @@ impl<Key, Value> HashMapWithView<Key, Value> where Key: View + Eq + Hash {
             final(self)@ == old(self)@.insert(k@, v),
             previous == old(self)@.get(k@),
     {
-        proof {
-            reveal(obeys_view_eq);
-            self.lemma_view();
-        }
-        let ghost before = self@;
-        let ghost old_m = self.m@;
-        let previous = self.m.insert(k, v);
-        proof {
-            self.lemma_view();
-            let stored_key = match &previous {
-                Some(old_value) => choose|stored: Key|
-                    {
-                        &&& #[trigger] old_m.contains_key(stored)
-                        &&& k.eq_spec(&stored)
-                        &&& *old_value == old_m[stored]
-                        &&& self.m@ == old_m.insert(stored, v)
-                    },
-                None => k,
-            };
-            assert(stored_key@ == k@);
-            assert(self.m@.contains_key(stored_key));
-            assert_maps_equal!(self@, before.insert(k@, v), view => {
-                if view == k@ {
-                    assert(self@.contains_key(view));
-                    assert(self@[view] == v);
-                } else if self@.contains_key(view) {
-                    let stored = choose|stored: Key|
-                        #[trigger] self.m@.contains_key(stored) && stored@ == view;
-                    assert(old_m.contains_key(stored));
-                    assert(before.contains_key(view));
-                    assert(self@[view] == before[view]);
-                }
-                if before.contains_key(view) && view != k@ {
-                    let stored = choose|stored: Key|
-                        #[trigger] old_m.contains_key(stored) && stored@ == view;
-                    assert(self.m@.contains_key(stored));
-                    assert(self@.contains_key(view));
-                }
-            });
-        }
-        previous
+        broadcast use lemma_insert_view;
+
+        self.m.insert(k, v)
     }
 
     /// Removes the given key from the map and returns the value. If the key is not present in the map, returns `None`
@@ -527,32 +680,9 @@ impl<Value> StringHashMap<Value> {
             final(self).well_formed(),
             final(self)@ == old(self)@.remove(k@),
     {
-        proof {
-            self.m.lemma_view();
-        }
-        let ghost before = self@;
-        let ghost old_m = self.m.m@;
-        let out = self.m.m.remove(k);
-        proof {
-            self.m.lemma_view();
-            if out is None && before.contains_key(k@) {
-                let stored = choose|stored: String| #[trigger]
-                    old_m.contains_key(stored) && stored@ == k@;
-                assert(k.eq_spec(<String as BorrowSpec<str>>::borrow_spec(&stored)));
-            }
-            assert_maps_equal!(self@, before.remove(k@), view => {
-                if self@.contains_key(view) {
-                    let stored = choose|stored: String| #[trigger]
-                        self.m.m@.contains_key(stored) && stored@ == view;
-                    assert(view != k@);
-                }
-                if before.contains_key(view) && view != k@ {
-                    let stored = choose|stored: String| #[trigger]
-                        old_m.contains_key(stored) && stored@ == view;
-                    assert(self.m.m@.contains_key(stored));
-                }
-            });
-        }
+        broadcast use lemma_remove_str;
+
+        self.m.m.remove(k);
     }
 
     /// Returns true if the map contains the given key.
@@ -579,31 +709,9 @@ impl<Value> StringHashMap<Value> {
                 None => !self@.contains_key(k@),
             },
     {
-        proof {
-            self.m.lemma_view();
-        }
-        let result = self.m.m.get(k);
-        proof {
-            match result {
-                Some(value) => {
-                    let stored = choose|stored: String|
-                        {
-                            &&& #[trigger] self.m.m@.contains_key(stored)
-                            &&& k.eq_spec(<String as BorrowSpec<str>>::borrow_spec(&stored))
-                            &&& self.m.m@[stored] == *value
-                        };
-                    assert(stored@ == k@);
-                },
-                None => {
-                    if self@.contains_key(k@) {
-                        let stored = choose|stored: String| #[trigger]
-                            self.m.m@.contains_key(stored) && stored@ == k@;
-                        assert(k.eq_spec(<String as BorrowSpec<str>>::borrow_spec(&stored)));
-                    }
-                },
-            }
-        }
-        result
+        broadcast use lemma_get_str;
+
+        self.m.m.get(k)
     }
 
     /// Clears all key-value pairs in the map. Retains the allocated memory for reuse.
