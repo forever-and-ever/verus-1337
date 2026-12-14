@@ -3898,10 +3898,10 @@ pub(crate) fn expr_to_vir_innermost<'tcx>(
             Ok(ExprOrPlace::Expr(closure_to_vir(bctx, expr, expr_typ()?, false, None)?))
         }
         ExprKind::Index(tgt_expr, idx_expr, _span) => {
-            if bctx.in_ghost {
-                crate::internal_err!(
+            if bctx.in_ghost && (bctx.mode != Mode::Spec || bctx.types.is_method_call(expr)) {
+                unsupported_err!(
                     expr.span,
-                    "index operator [] in ghost code (note: usually the syntax macro would turn this into a call to `spec_index`"
+                    "raw indexing in ghost code outside a spec array or slice read"
                 )
             }
             let tgt_expr_ty = bctx.types.expr_ty_adjusted(tgt_expr);
@@ -3916,6 +3916,19 @@ pub(crate) fn expr_to_vir_innermost<'tcx>(
                     TyKind::Slice(..) => vir::ast::ArrayKind::Slice,
                     _ => panic!("expected array or slice, found {tgt_expr_ty}"),
                 };
+                if bctx.in_ghost {
+                    // dual_spec keeps Rust's native [] syntax. Only after rustc
+                    // has ruled out overloaded Index may we use the same
+                    // total read as builtin::array_index. Executable reads
+                    // below are still places and must prove their bounds.
+                    let target = expr_to_vir_consume(bctx, tgt_expr)?;
+                    let index = expr_to_vir_consume(bctx, idx_expr)?;
+                    return mk_expr(ExprX::Binary(
+                        BinaryOp::Index(kind, BoundsCheck::Allow),
+                        target,
+                        index,
+                    ));
+                }
                 let tgt_vir = expr_to_vir_place(bctx, tgt_expr)?;
                 let idx_vir = expr_to_vir(bctx, idx_expr)?.consume(bctx, idx_ty);
                 let placex = PlaceX::Index(tgt_vir, idx_vir, kind, BoundsCheck::Error);

@@ -1073,6 +1073,24 @@ test_verify_one_file! {
 }
 
 test_verify_one_file! {
+    #[test] dual_index_keeps_executable_bounds_check code!{
+        use vstd::prelude::*;
+
+        #[verus_verify(dual_spec)]
+        #[verus_spec(requires i < bytes.len(), returns read(bytes, i))]
+        fn read(bytes: &[u8], i: usize) -> u8 {
+            bytes[i]
+        }
+
+        #[verus_verify(dual_spec)]
+        #[verus_spec(returns lookup(table, i))]
+        fn lookup(table: [u8; 32], i: usize) -> u8 {
+            table[i] // FAILS
+        }
+    } => Err(err) => assert_one_fails(err)
+}
+
+test_verify_one_file! {
     #[test] test_dual_spec_open code!{
         mod m {
             use super::*;
