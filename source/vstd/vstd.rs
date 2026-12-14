@@ -87,6 +87,7 @@ pub mod relations;
 pub mod resource;
 pub mod rwlock;
 pub mod seq;
+#[cfg(verus_keep_ghost)]
 pub mod seq_edit;
 pub mod seq_lib;
 pub mod set;

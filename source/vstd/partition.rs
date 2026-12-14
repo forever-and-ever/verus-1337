@@ -1,10 +1,9 @@
 //! Divide n indivisible units among k workers. Work is numbered from
 //! zero. Earlier workers get the remainder; workers may have empty ranges.
-#[allow(unused_imports)]
+#[cfg(verus_keep_ghost)]
 use super::arithmetic::div_mod::{lemma_fundamental_div_mod, lemma_mod_bound};
-#[allow(unused_imports)]
+#[cfg(verus_keep_ghost)]
 use super::arithmetic::mul::*;
-#[allow(unused_imports)]
 use super::prelude::*;
 
 verus! {

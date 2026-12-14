@@ -10,7 +10,8 @@ use tempfile::tempdir;
 use toml::{Table, Value};
 
 fn compute_test_dir(dir: &str) -> std::path::PathBuf {
-    target_profile_dir().parent().unwrap().parent().unwrap().join(dir)
+    // Fixtures belong to the source tree, not the configured build directory.
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join(dir)
 }
 
 fn parse_toml_file(path: &std::path::Path) -> Table {
