@@ -1,3 +1,24 @@
+# verus-1337
+
+What if the proof is right and the compiler saw a different program?
+
+This research fork of [Verus](https://github.com/verus-lang/verus) compares
+each selected function as Verus sees it during proof with rustc’s executable
+mid-level representation (MIR). It can also follow a guard through the generated
+`Future`, including the code that runs if nobody polls it again.
+
+Try [`publish`](examples/checked/custody.rs). Two implementations satisfy
+the same postcondition. Cancel them at the second `await` and one leaves
+the caller’s cell half-updated. `--check-custody publish@1=rollback`
+rejects that implementation.
+
+[Build and check the fork](FORK.md) · [Runnable examples](examples/checked) ·
+[Trust boundary](FORK.md#what-you-still-trust)
+
+The playground, downloads and documentation below describe upstream Verus.
+
+---
+
 [![Quick Start](https://img.shields.io/badge/tutorial-quick%20start-informational)](https://verus-lang.github.io/verus/guide/getting_started.html) [![Verus docs](https://img.shields.io/badge/docs-verus-informational)](https://verus-lang.github.io/verus/guide/) [![Library Documentation](https://img.shields.io/badge/docs-vstd-informational)](https://verus-lang.github.io/verus/verusdoc/vstd/) [![project chat](https://img.shields.io/badge/zulip-join_chat-brightgreen.svg)](https://verus-lang.zulipchat.com)
 
 # <a href="https://verus-lang.github.io/verus/verus/logo.html"><img height="60px" src="https://verus-lang.github.io/verus/verus/assets/verus-color.svg" alt="Verus" /></a> <a href="https://github.com/verus-lang/verus"><picture><source media="(prefers-color-scheme: dark)" height="60px" height="60px" srcset="https://verus-lang.github.io/verus/verus/assets/verus-text-dark.svg" /><img height="60px" height="60px" src="https://verus-lang.github.io/verus/verus/assets/verus-text-light.svg" alt="Verus" /></picture></a>
