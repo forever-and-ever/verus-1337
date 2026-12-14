@@ -116,14 +116,14 @@ fn roundtrip<T>(m: &mut HashMap<String, T>, k: String, q: &str, value: T) -> (ou
     broadcast use group_key_view;
 
     let previous = m.insert(k, value);
-    let present = m.contains_key(q);
-    assert(present);
-    let found = m.get(q);
-    assert(found is Some && *found->Some_0 == value);
-    let actual = m.remove(q);
-    assert(actual == Some(value));
-    let remains = m.contains_key(q);
-    assert(!remains);
+    let _present = m.contains_key(q);
+    assert(_present);
+    let _found = m.get(q);
+    assert(_found is Some && *_found->Some_0 == value);
+    let _actual = m.remove(q);
+    assert(_actual == Some(value));
+    let _remains = m.contains_key(q);
+    assert(!_remains);
     previous
 }
 
