@@ -76,6 +76,7 @@ pub mod multiset;
 pub mod multiset_lib;
 #[cfg(verus_keep_ghost)]
 pub mod mut_ref;
+pub mod partition;
 pub mod pervasive;
 pub mod predicate;
 pub mod proph;
@@ -84,6 +85,7 @@ pub mod relations;
 pub mod resource;
 pub mod rwlock;
 pub mod seq;
+pub mod seq_edit;
 pub mod seq_lib;
 pub mod set;
 pub mod set_lib;

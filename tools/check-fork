@@ -45,3 +45,8 @@ file="$here/iterators.rs"
 "$verus" --no-cheating --compile "$file" -o "$scratch/iterators"
 "$scratch/iterators"
 reject 'assertion failed' "$file"
+
+file="$here/automation.rs"
+"$verus" --no-cheating --compile "$file" -o "$scratch/automation"
+"$scratch/automation"
+reject 'assertion failed' "$file"

@@ -244,27 +244,104 @@ pub proof fn lemma_filter_map_complete<A, B, F: FnMut(A) -> Option<B>>(
     }
 }
 
-proof fn fold_at<A, B, F: FnMut(B, A) -> B>(
+// A forward simulation of every reachable accumulator. The concrete
+// callback can be stateful: any return satisfying its contract will do.
+#[verifier::prophetic]
+pub open spec fn preserves<A, B, S, F: FnMut(B, A) -> B>(
+    f: F,
+    step: spec_fn(S, A) -> S,
+    related: spec_fn(B, S) -> bool,
+) -> bool {
+    forall|b: B, s: S, x: A, ret: B|
+        #![trigger related(b, s), f.ensures((b, x), ret)]
+        related(b, s) && f.ensures((b, x), ret) ==> related(ret, step(s, x))
+}
+
+proof fn fold_at<A, B, S, F: FnMut(B, A) -> B>(
     xs: Seq<A>,
     ready: Seq<bool>,
     init: B,
     f: F,
     states: Seq<B>,
-    step: spec_fn(B, A) -> B,
+    model: S,
+    step: spec_fn(S, A) -> S,
+    related: spec_fn(B, S) -> bool,
     k: int,
 )
     requires
         super::fold_prefix(xs, ready, init, f, states),
-        forall|acc: B, x: A, y: B| #[trigger] f.ensures((acc, x), y) ==> y == step(acc, x),
+        related(init, model),
+        preserves(f, step, related),
         0 <= k < states.len(),
     ensures
-        states[k] == xs.take(k).fold_left(init, step),
+        related(states[k], xs.take(k).fold_left(model, step)),
     decreases k,
 {
     if k > 0 {
-        fold_at(xs, ready, init, f, states, step, k - 1);
+        fold_at(xs, ready, init, f, states, model, step, related, k - 1);
         assert(xs.take(k).drop_last() =~= xs.take(k - 1));
         assert(f.ensures((states[k - 1], xs[k - 1]), states[k]));
+        assert(related(states[k], step(xs.take(k - 1).fold_left(model, step), xs[k - 1])));
+    }
+}
+
+proof fn fold_result<A, B, S, F: FnMut(B, A) -> B>(
+    xs: Seq<A>,
+    ready: Seq<bool>,
+    init: B,
+    f: F,
+    result: B,
+    model: S,
+    step: spec_fn(S, A) -> S,
+    related: spec_fn(B, S) -> bool,
+)
+    requires
+        super::fold_post(xs, ready, init, f, result),
+        related(init, model),
+        preserves(f, step, related),
+    ensures
+        related(result, xs.fold_left(model, step)),
+{
+    let states = choose|s: Seq<B>|
+        #![trigger s.len()]
+        super::fold_prefix(xs, ready, init, f, s) && s.len() == xs.len() + 1 && result == s.last();
+    fold_at(xs, ready, init, f, states, model, step, related, xs.len() as int);
+    assert(xs.take(xs.len() as int) =~= xs);
+}
+
+/// Call once, before Iterator::fold. A local step law supplies both its
+/// callback precondition on reachable states and its abstract result on
+/// return. The relation can include a representation invariant.
+pub proof fn lemma_fold_simulation<A, B, S, F: FnMut(B, A) -> B>(
+    xs: Seq<A>,
+    ready: Seq<bool>,
+    init: B,
+    f: F,
+    model: S,
+    step: spec_fn(S, A) -> S,
+    related: spec_fn(B, S) -> bool,
+)
+    requires
+        related(init, model),
+        preserves(f, step, related),
+        forall|b: B, s: S, x: A|
+            #![trigger related(b, s), f.requires((b, x))]
+            related(b, s) ==> f.requires((b, x)),
+    ensures
+        super::fold_requires(xs, ready, init, f),
+        forall|r: B| #[trigger]
+            super::fold_post(xs, ready, init, f, r) ==> related(r, xs.fold_left(model, step)),
+{
+    assert forall|s: Seq<B>| #[trigger]
+        super::fold_prefix(xs, ready, init, f, s) && s.len() - 1 < xs.len() && ready[s.len()
+            - 1] implies f.requires((s.last(), xs[s.len() - 1])) by {
+        fold_at(xs, ready, init, f, s, model, step, related, s.len() - 1);
+    }
+    assert forall|r: B| #[trigger] super::fold_post(xs, ready, init, f, r) implies related(
+        r,
+        xs.fold_left(model, step),
+    ) by {
+        fold_result(xs, ready, init, f, r, model, step, related);
     }
 }
 
@@ -284,11 +361,7 @@ pub proof fn lemma_fold_complete<A, B, F: FnMut(B, A) -> B>(
     ensures
         result == xs.fold_left(init, step),
 {
-    let states = choose|s: Seq<B>|
-        #![trigger s.len()]
-        super::fold_prefix(xs, ready, init, f, s) && s.len() == xs.len() + 1 && result == s.last();
-    fold_at(xs, ready, init, f, states, step, xs.len() as int);
-    assert(xs.take(xs.len() as int) =~= xs);
+    fold_result(xs, ready, init, f, result, init, step, |x: B, y: B| x == y);
 }
 
 } // verus!
