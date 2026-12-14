@@ -68,6 +68,7 @@ pub fn assoc_type_impls_to_air(ctx: &Ctx, assocs: &Vec<AssocTypeImpl>) -> Comman
         let mut typ_params = typ_params.clone();
         let mut typ_bounds = typ_bounds.clone();
         let (substs, extra_trigger_terms) = crate::traits::fix_missing_trigger_params(
+            ctx,
             &mut typ_params,
             &mut typ_bounds,
             trait_typ_args,
@@ -95,9 +96,7 @@ pub fn assoc_type_impls_to_air(ctx: &Ctx, assocs: &Vec<AssocTypeImpl>) -> Comman
                 decoration
             );
             let mut trigs = vec![projection];
-            for extra_trigger_term in extra_trigger_terms.iter() {
-                trigs.push(crate::sst_to_air::typ_to_id(ctx, extra_trigger_term));
-            }
+            trigs.extend_from_slice(&extra_trigger_terms);
             let bind = func_bind_trig(ctx, qname, &typ_params, &Arc::new(vec![]), &trigs, None);
             let mut req_bounds = crate::traits::trait_bounds_to_air(ctx, &typ_bounds);
             req_bounds.extend(eqs.clone());

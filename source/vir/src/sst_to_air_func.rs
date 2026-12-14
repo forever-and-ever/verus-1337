@@ -113,7 +113,7 @@ fn func_def_quant(
     typ_args: &Typs,
     params: &Pars,
     pre: &Vec<Expr>,
-    extra_trigger_terms: &Vec<Typ>,
+    extra_trigger_terms: &[Expr],
     extra_binder: Option<Bind>,
     body: Expr,
 ) -> Result<Expr, VirErr> {
@@ -133,9 +133,7 @@ fn func_def_quant(
         f_imply = mk_bind_expr(&extra_binder, &f_imply);
     }
     let mut trigs = vec![f_app];
-    for extra_trigger_term in extra_trigger_terms.iter() {
-        trigs.push(crate::sst_to_air::typ_to_id(ctx, extra_trigger_term));
-    }
+    trigs.extend_from_slice(extra_trigger_terms);
     Ok(mk_bind_expr(
         &func_bind_trig(ctx, qid_name.to_string(), typ_params, params, &trigs, opts),
         &f_imply,
@@ -520,7 +518,7 @@ fn req_ens_to_air(
             &typ_args,
             &params,
             &vec![],
-            &vec![],
+            &[],
             None,
             body,
         )?;

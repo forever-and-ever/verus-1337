@@ -1659,12 +1659,13 @@ pub(crate) fn hide_projections(typs: &Typs) -> (Typs, Vec<(Ident, Typ)>) {
 // We need to either add terms to the trigger or remove A from the typ_params.
 // Return value: ((substitutions A := t), extra trigger terms)
 pub(crate) fn fix_missing_trigger_params(
+    ctx: &Ctx,
     typ_params: &mut Idents,
     typ_bounds: &mut GenericBounds,
     trait_typ_args: &Typs,
-) -> (Vec<(Ident, Typ)>, Vec<Typ>) {
+) -> (Vec<(Ident, Typ)>, Vec<air::ast::Expr>) {
     let mut substitutions: Vec<(Ident, Typ)> = Vec::new();
-    let mut extra_trigger_terms: Vec<Typ> = Vec::new();
+    let mut extra_trigger_terms = Vec::new();
     let mut already_in_trigger = crate::sst_util::free_vars_typs(trait_typ_args);
     if typ_params.iter().all(|p| already_in_trigger.contains(p)) {
         // By far the common case is that no fixups are needed:
@@ -1743,7 +1744,26 @@ pub(crate) fn fix_missing_trigger_params(
         }
         for t in &candidate_terms1 {
             if crate::sst_util::free_vars_typ(t).contains(p) {
-                extra_trigger_terms.push(t.clone());
+                let id = crate::sst_to_air::typ_to_id(ctx, t);
+                // Item = &T is two SMT terms: (REF T.dec) and T.id. The
+                // latter alone is a bare variable, not a usable pattern.
+                // A bound such as T: Copy mentions both halves. Use its
+                // existing predicate without changing the axiom's body.
+                if matches!(&*id, air::ast::ExprX::Var(_)) {
+                    for bound in typ_bounds.iter() {
+                        if let GenericBoundX::Trait(tr @ TraitId::Path(_), args) = &**bound {
+                            let vars = crate::sst_util::free_vars_typs(args);
+                            if vars.contains(p)
+                                && let Some(term) = trait_bound_to_air(ctx, tr, args)
+                            {
+                                extra_trigger_terms.push(term);
+                                already_in_trigger.extend(vars);
+                                continue 'next;
+                            }
+                        }
+                    }
+                }
+                extra_trigger_terms.push(id);
                 crate::sst_util::free_vars_typ_insert(t, &mut already_in_trigger);
                 continue 'next;
             }
@@ -1759,7 +1779,7 @@ pub(crate) fn fix_missing_trigger_params_fn(
     fn_typ_params: &mut Idents,
     typ_bounds: &mut GenericBounds,
     trait_typ_args: &Typs,
-) -> (Option<air::ast::Bind>, Vec<Typ>) {
+) -> (Option<air::ast::Bind>, Vec<air::ast::Expr>) {
     // FunctionX typ_params contains both the trait impl type params and the inner function params
     // REVIEW: maybe these should be kept separate in FunctionX;
     // it's inconvenient here to have to split them up and put them back together.
@@ -1767,7 +1787,7 @@ pub(crate) fn fix_missing_trigger_params_fn(
     assert!(*trait_impl.x.typ_params == fn_typ_params[0..trait_impl.x.typ_params.len()]);
     let mut typ_params = trait_impl.x.typ_params.clone();
     let (substitutions, extra_trigger_terms) =
-        fix_missing_trigger_params(&mut typ_params, typ_bounds, trait_typ_args);
+        fix_missing_trigger_params(ctx, &mut typ_params, typ_bounds, trait_typ_args);
     Arc::make_mut(&mut typ_params)
         .extend(fn_typ_params[trait_impl.x.typ_params.len()..].iter().cloned());
     *fn_typ_params = typ_params;
@@ -1804,7 +1824,7 @@ pub fn trait_impl_to_air(ctx: &Ctx, imp: &TraitImpl) -> Commands {
     let mut typ_params = imp.x.typ_params.clone();
     let mut typ_bounds = imp.x.typ_bounds.clone();
     let (_, extra_trigger_terms) =
-        fix_missing_trigger_params(&mut typ_params, &mut typ_bounds, &imp.x.trait_typ_args);
+        fix_missing_trigger_params(ctx, &mut typ_params, &mut typ_bounds, &imp.x.trait_typ_args);
     let (trait_typ_args, holes) = hide_projections(&imp.x.trait_typ_args);
     let (typ_params, eqs) = crate::sst_to_air_func::hide_projections_air(ctx, &typ_params, holes);
     let tr_bound =
@@ -1817,9 +1837,7 @@ pub fn trait_impl_to_air(ctx: &Ctx, imp: &TraitImpl) -> Commands {
     let name =
         format!("{}_{}", path_as_friendly_rust_name(&imp.x.impl_path), crate::def::QID_TRAIT_IMPL);
     let mut trigs = vec![tr_bound.clone()];
-    for extra_trigger_term in extra_trigger_terms.iter() {
-        trigs.push(crate::sst_to_air::typ_to_id(ctx, extra_trigger_term));
-    }
+    trigs.extend(extra_trigger_terms);
     let bind = crate::sst_to_air_func::func_bind_trig(
         ctx,
         name,
