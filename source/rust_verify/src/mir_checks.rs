@@ -84,6 +84,10 @@ impl<'a> Session<'a> {
         let Some(path) = deps else { return Ok(None) };
         let mut info = rustc_dep_info::Contents::read_file(&path)
             .map_err(|e| eprintln!("error: cannot read plain dep-info: {e}"))?;
+        if info.targets.is_empty() {
+            eprintln!("error: rustc did not record plain dep-info");
+            return Err(());
+        }
         info.targets.clear(); // only the real build produces artifacts
         Ok(Some(info))
     }
