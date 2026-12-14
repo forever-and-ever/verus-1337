@@ -1,6 +1,7 @@
 //! The proof works for arbitrary input lengths. The native oracle uses
 //! ordinary loops, not the adapters whose contracts are under test.
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
 use vstd::std_specs::iter::{IteratorSpec, lemma_filter_map_complete, lemma_fold_complete};
 
 verus! {

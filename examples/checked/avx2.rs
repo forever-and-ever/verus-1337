@@ -2,6 +2,7 @@
 //! functions and lane models with the CPU. No global AVX2 flag is needed.
 use core::arch::x86_64::*;
 use vstd::avx2::*;
+#[cfg(verus_keep_ghost)]
 use vstd::bits::nat_count_ones;
 use vstd::prelude::*;
 

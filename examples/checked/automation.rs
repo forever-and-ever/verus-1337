@@ -1,7 +1,9 @@
 //! Three clients of proved rules. They import the expensive rules locally.
 use vstd::partition::*;
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
 use vstd::seq_edit::*;
+#[cfg(verus_keep_ghost)]
 use vstd::std_specs::iter::{IteratorSpec, lemma_fold_simulation};
 
 verus! {
@@ -20,6 +22,7 @@ struct Register {
     staged: u16,
 }
 
+#[cfg(verus_keep_ghost)]
 type Model = (u8, Option<u8>);
 
 spec fn view(r: Register) -> Model {

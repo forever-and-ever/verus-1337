@@ -62,10 +62,15 @@ file="$here/automation.rs"
 "$scratch/automation"
 reject 'assertion failed' "$file"
 
+features=()
 if [[ $(uname -m) == x86_64 ]]; then
+    features=(--features x86-intrinsics)
     file="$here/avx2.rs"
     "$verus" --no-cheating --compile "$file" -o "$scratch/avx2"
     "$scratch/avx2"
     reject 'precondition not satisfied' "$file"
     reject 'assertion failed' "$file" --cfg wrong_half
 fi
+
+# This also rebuilds vstd with ordinary Cargo. Stay outside source/.cargo.
+(cd "$here" && cargo test --locked --release "${features[@]}")

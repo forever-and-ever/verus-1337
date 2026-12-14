@@ -2,6 +2,7 @@
 //! back to the parent slice, entry or option when the borrows end.
 use std::collections::HashMap;
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
 use vstd::std_specs::hash::hash_map_wf;
 
 verus! {
