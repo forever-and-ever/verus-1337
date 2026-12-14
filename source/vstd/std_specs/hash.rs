@@ -2290,6 +2290,56 @@ pub assume_specification<'a, K, V, A: Allocator>[ Entry::or_insert ](
         entry.final_value() == Some(*final(value)),
 ;
 
+pub assume_specification<'a, K, V, A: Allocator, F: FnOnce() -> V>[ Entry::or_insert_with ](
+    entry: Entry<'a, K, V, A>,
+    f: F,
+) -> (value: &'a mut V)
+    requires
+        entry.value().is_none() ==> call_requires(f, ()),
+    ensures
+        super::option::value_or_init(entry.value(), f, *value),
+        entry.final_value() == Some(*final(value)),
+;
+
+pub assume_specification<'a, K, V: Default>[ Entry::or_default ](entry: Entry<'a, K, V>) -> (value:
+    &'a mut V)
+    ensures
+        super::option::value_or_init(entry.value(), V::default, *value),
+        entry.final_value() == Some(*final(value)),
+;
+
+pub assume_specification<'a, K, V, A: Allocator, F: FnOnce(&K) -> V>[ Entry::or_insert_with_key ](
+    entry: Entry<'a, K, V, A>,
+    f: F,
+) -> (value: &'a mut V)
+    requires
+        entry.value().is_none() ==> call_requires(f, (&entry.spec_key(),)),
+    ensures
+        match entry.value() {
+            Some(v) => *value == v,
+            None => call_ensures(f, (&entry.spec_key(),), *value),
+        },
+        entry.final_value() == Some(*final(value)),
+;
+
+pub assume_specification<'a, K, V, A: Allocator, F: FnOnce(&mut V)>[ Entry::and_modify ](
+    entry: Entry<'a, K, V, A>,
+    f: F,
+) -> (result: Entry<'a, K, V, A>)
+    requires
+        forall|x: &mut V| entry.value() == Some(*x) ==> #[trigger] call_requires(f, (x,)),
+    ensures
+        result.spec_key() == entry.spec_key(),
+        result.final_value() == entry.final_value(),
+        entry.value().is_none() ==> result.value().is_none(),
+        entry.value().is_some() ==> exists|x: &mut V|
+            {
+                &&& entry.value() == Some(*x)
+                &&& #[trigger] call_ensures(f, (x,), ())
+                &&& result.value() == Some(*final(x))
+            },
+;
+
 pub assume_specification<'a, K, V, A: Allocator>[ Entry::insert_entry ](
     entry: Entry::<'a, K, V, A>,
     value: V,

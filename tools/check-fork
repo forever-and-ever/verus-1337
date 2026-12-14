@@ -35,3 +35,8 @@ reject 'return different values' "$file" --check-translation drift
 reject 'MIR can panic' "$file" --check-translation panic_only
 reject 'empty input domain' "$file" --check-translation vacuous
 reject 'expected machine integer or bool' "$file" --check-translation pointer
+
+file="$here/borrows.rs"
+"$verus" --no-cheating --compile "$file" -o "$scratch/borrows"
+"$scratch/borrows"
+reject 'assertion failed' "$file"

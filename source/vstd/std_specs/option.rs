@@ -222,6 +222,36 @@ pub assume_specification<T>[ Option::<T>::take ](option: &mut Option<T>) -> (t: 
     no_unwind
 ;
 
+pub assume_specification<T>[ Option::<T>::replace ](option: &mut Option<T>, value: T) -> (previous:
+    Option<T>)
+    ensures
+        previous == *old(option),
+        *final(option) == Some(value),
+    opens_invariants none
+    no_unwind
+;
+
+// A false predicate keeps the *modified* value, not the value before the call.
+pub assume_specification<T, P: FnOnce(&mut T) -> bool>[ Option::<T>::take_if ](
+    option: &mut Option<T>,
+    predicate: P,
+) -> (taken: Option<T>)
+    requires
+        forall|x: &mut T| *old(option) == Some(*x) ==> #[trigger] call_requires(predicate, (x,)),
+    ensures
+        old(option).is_none() ==> taken.is_none() && final(option).is_none(),
+        old(option).is_some() ==> exists|x: &mut T|
+            {
+                &&& *old(option) == Some(*x)
+                &&& #[trigger] call_ensures(predicate, (x,), taken.is_some())
+                &&& if taken.is_some() {
+                    taken == Some(*final(x)) && final(option).is_none()
+                } else {
+                    *final(option) == Some(*final(x))
+                }
+            },
+;
+
 // map
 pub assume_specification<T, U, F: FnOnce(T) -> U>[ Option::<T>::map ](a: Option<T>, f: F) -> (ret:
     Option<U>)
@@ -438,6 +468,35 @@ pub assume_specification<T>[ Option::insert ](option: &mut Option<T>, value: T) 
     ensures
         *res == value,
         *final(option) == Some(*final(res)),
+;
+
+/// Initialization shared by Option and a hash map's entry API. The initializer
+/// need only be callable on the vacant path.
+#[verifier::prophetic]
+pub open spec fn value_or_init<T, F: FnOnce() -> T>(before: Option<T>, f: F, value: T) -> bool {
+    match before {
+        Some(previous) => value == previous,
+        None => call_ensures(f, (), value),
+    }
+}
+
+pub assume_specification<T, F: FnOnce() -> T>[ Option::get_or_insert_with ](
+    option: &mut Option<T>,
+    f: F,
+) -> (value: &mut T)
+    requires
+        old(option).is_none() ==> call_requires(f, ()),
+    ensures
+        value_or_init(*old(option), f, *value),
+        *final(option) == Some(*final(value)),
+;
+
+pub assume_specification<T: Default>[ Option::get_or_insert_default ](
+    option: &mut Option<T>,
+) -> (value: &mut T)
+    ensures
+        value_or_init(*old(option), T::default, *value),
+        *final(option) == Some(*final(value)),
 ;
 
 #[doc(hidden)]

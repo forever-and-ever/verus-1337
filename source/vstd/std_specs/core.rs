@@ -187,6 +187,21 @@ pub assume_specification<T>[ core::mem::swap::<T> ](a: &mut T, b: &mut T)
     no_unwind
 ;
 
+pub assume_specification<T>[ core::mem::replace::<T> ](dest: &mut T, src: T) -> (previous: T)
+    ensures
+        previous == *old(dest),
+        *final(dest) == src,
+    opens_invariants none
+    no_unwind
+;
+
+// Default runs before the move and may unwind or have effects.
+pub assume_specification<T: Default>[ core::mem::take::<T> ](dest: &mut T) -> (previous: T)
+    ensures
+        previous == *old(dest),
+        call_ensures(T::default, (), *final(dest)),
+;
+
 #[verifier::external_type_specification]
 pub struct ExOrdering(core::cmp::Ordering);
 

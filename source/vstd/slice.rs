@@ -68,6 +68,38 @@ pub const exec fn slice_index_get<T>(slice: &[T], i: usize) -> (out: &T)
     &slice[i]
 }
 
+/// Two independent borrows in caller order. Equal or out-of-range indices
+/// leave the slice intact. All changes outside the two slots are excluded.
+#[inline]
+pub fn get_two_mut<T>(s: &mut [T], i: usize, j: usize) -> (pair: Option<(&mut T, &mut T)>)
+    ensures
+        if i != j && i < old(s).len() && j < old(s).len() {
+            pair matches Some((x, y)) && *x == old(s)@[i as int] && *y == old(s)@[j as int]
+                && final(s)@ == old(s)@.update(i as int, *final(x)).update(j as int, *final(y))
+        } else {
+            pair.is_none() && final(s)@ == old(s)@
+        },
+{
+    broadcast use {group_slice_axioms, group_seq_lemmas};
+
+    if i == j || i >= s.len() || j >= s.len() {
+        return None;
+    }
+    let (lo, hi) = if i < j {
+        (i, j)
+    } else {
+        (j, i)
+    };
+    let (before, after) = s.split_at_mut(hi);
+    let a = &mut before[lo];
+    let b = &mut after[0];
+    if i < j {
+        Some((a, b))
+    } else {
+        Some((b, a))
+    }
+}
+
 ////// Len (with autospec)
 #[cfg_attr(all(verus_keep_ghost), rustc_diagnostic_item = "verus::vstd::slice::spec_slice_len")]
 pub uninterp spec fn spec_slice_len<T>(slice: &[T]) -> usize;

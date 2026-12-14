@@ -650,6 +650,18 @@ pub assume_specification<T> [ <[T]>::split_at_checked ](slice: &[T], mid: usize)
     no_unwind
 ;
 
+pub assume_specification<T> [ <[T]>::split_at_mut_checked ](slice: &mut [T], mid: usize) -> (ret: Option<(&mut [T], &mut [T])>)
+    ensures
+        mid > old(slice).len() ==> ret.is_none() && final(slice)@ == old(slice)@,
+        mid <= old(slice).len() ==> (ret matches Some((a, b))
+            && a@ == old(slice)@[..mid]
+            && b@ == old(slice)@[mid..]
+            && a@.len() == final(a)@.len()
+            && b@.len() == final(b)@.len()
+            && final(slice)@ == final(a)@ + final(b)@),
+    no_unwind
+;
+
 pub assume_specification<T> [ <[T]>::split_at_unchecked ](slice: &[T], mid: usize) -> (ret: (&[T], &[T]))
     requires
         0 <= mid <= slice.len(),
@@ -686,6 +698,52 @@ pub assume_specification<T> [ <[T]>::split_first_mut ](slice: &mut [T]) -> (ret:
             && b@.len() == final(b)@.len()
             && final(slice)@ == seq![*final(a)] + final(b)@
         )
+    no_unwind
+;
+
+pub assume_specification<T> [ <[T]>::split_last ](slice: &[T]) -> (ret: Option<(&T, &[T])>)
+    ensures
+        slice.len() == 0 ==> ret.is_none(),
+        slice.len() > 0 ==> (ret matches Some((last, rest))
+            && *last == slice@.last()
+            && rest@ == slice@.drop_last()),
+    no_unwind
+;
+
+pub assume_specification<T> [ <[T]>::split_last_mut ](slice: &mut [T]) -> (ret: Option<(&mut T, &mut [T])>)
+    ensures
+        old(slice).len() == 0 ==> ret.is_none() && final(slice)@ == old(slice)@,
+        old(slice).len() > 0 ==> (ret matches Some((last, rest))
+            && *last == old(slice)@.last()
+            && rest@ == old(slice)@.drop_last()
+            && rest@.len() == final(rest)@.len()
+            && final(slice)@ == final(rest)@.push(*final(last))),
+    no_unwind
+;
+
+pub assume_specification<T, const N: usize> [ <[T]>::split_first_chunk_mut::<N> ](
+    slice: &mut [T],
+) -> (ret: Option<(&mut [T; N], &mut [T])>)
+    ensures
+        N > old(slice).len() ==> ret.is_none() && final(slice)@ == old(slice)@,
+        N <= old(slice).len() ==> (ret matches Some((head, tail))
+            && head@ == old(slice)@[..N]
+            && tail@ == old(slice)@[N..]
+            && tail@.len() == final(tail)@.len()
+            && final(slice)@ == final(head)@ + final(tail)@),
+    no_unwind
+;
+
+pub assume_specification<T, const N: usize> [ <[T]>::split_last_chunk_mut::<N> ](
+    slice: &mut [T],
+) -> (ret: Option<(&mut [T], &mut [T; N])>)
+    ensures
+        N > old(slice).len() ==> ret.is_none() && final(slice)@ == old(slice)@,
+        N <= old(slice).len() ==> (ret matches Some((head, tail))
+            && head@ == old(slice)@[..(old(slice)@.len() - N)]
+            && tail@ == old(slice)@[(old(slice)@.len() - N)..]
+            && head@.len() == final(head)@.len()
+            && final(slice)@ == final(head)@ + final(tail)@),
     no_unwind
 ;
 
