@@ -4,7 +4,7 @@ mod common;
 use common::*;
 
 test_verify_one_file_with_options! {
-    #[test] test_is_core ["--is-core", "no-auto-import-verus_builtin"] => code! {
+    #[test] test_is_core ["--is-core", "no-auto-import-verus_builtin"] => core_fixture(code! {
         #![allow(unused_parens)]
         #![allow(unused_imports)]
         #![allow(dead_code)]
@@ -40,10 +40,10 @@ test_verify_one_file_with_options! {
         #![cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)]
 
         #[verifier::external]
-        #[path="../../../../builtin/src/lib.rs"]
+        #[path="builtin/src/lib.rs"]
         mod verus_builtin;
 
-        #[path="../../../../vstd/vstd.rs"]
+        #[path="vstd/vstd.rs"]
         mod vstd;
 
         // In --is-core mode, verus_builtin leaves Tracked's Deref impls to core.
@@ -106,5 +106,5 @@ test_verify_one_file_with_options! {
         }
 
         fn main() { }
-    } => Ok(())
+    }) => Ok(())
 }

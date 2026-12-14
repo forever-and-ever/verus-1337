@@ -809,6 +809,15 @@ pub const USE_PRELUDE: &str = crate::common::code_str! {
     use verus_builtin_macros::*;
 };
 
+// --is-core fixtures load actual source modules, not the rlibs. Resolve
+// #[path] relative to the workspace, not the build directory of the test.
+pub fn core_fixture(code: String) -> String {
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    ["builtin/src/lib.rs", "vstd/vstd.rs"].into_iter().fold(code, |code, path| {
+        code.replace(&format!("{path:?}"), &format!("{:?}", source.join(path)))
+    })
+}
+
 pub fn verify_one_file(name: &str, code: String, options: &[&str]) -> Result<TestErr, TestErr> {
     let mut options: Vec<_> = options.into_iter().map(|x| *x).collect();
     let mut no_prelude = false;
