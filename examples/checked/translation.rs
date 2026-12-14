@@ -62,6 +62,26 @@ fn divrem(n: usize, d: usize) -> (pair: (usize, usize))
     (q, r)
 }
 
+// Widen through From rather than a primitive cast. The proof needs
+// mathematical integers; the executable uses just one 128-bit word.
+fn wide_quotient(x: u64, y: u64, d: u64) -> (q: u128)
+    requires
+        d != 0,
+    ensures
+        q == (x as int * y) / (d as int),
+{
+    proof {
+        let a = x as int;
+        let b = y as int;
+        assert(a * b <= u128::MAX) by (nonlinear_arith)
+            requires
+                0 <= a <= u64::MAX,
+                0 <= b <= u64::MAX,
+        ;
+    }
+    u128::from(x) * u128::from(y) / u128::from(d)
+}
+
 // Equal indices are legal. The last read must see the most recent write,
 // including a conditional write through another index.
 fn transfer(bytes: &mut [u8], from: usize, to: usize, forward: bool) -> (r: u8)
@@ -123,6 +143,7 @@ fn selected(mask: u64, index: u8) -> bool
 
 } // verus!
 fn main() {
+    assert_eq!(wide_quotient(u64::MAX, u64::MAX, u64::MAX), u128::from(u64::MAX));
     for a in 0..=u8::MAX {
         for b in 0..=u8::MAX {
             let gap = u16::from(a.abs_diff(b));

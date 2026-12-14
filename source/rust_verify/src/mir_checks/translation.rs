@@ -32,10 +32,16 @@ type Check<T> = Result<T, String>;
 #[derive(Default, Clone)]
 pub(crate) struct Subjects(Arc<[Subject]>);
 
+#[derive(Clone)]
+struct Builtins {
+    slice_len: Option<Path>,
+    from: Option<Path>,
+}
+
 struct Subject {
     path: String,
     fun: Fun,
-    slice_len: Option<Path>,
+    builtins: Builtins,
     word_bits: u32,
     model: Mutex<Option<Check<Model>>>,
 }
@@ -45,9 +51,13 @@ impl Subjects {
         tcx: TyCtxt<'_>,
         paths: &[String],
         local: &HashMap<Fun, String>,
-        slice_len: Option<Path>,
+        path: impl Fn(DefId) -> Path,
     ) -> Self {
         let word_bits = tcx.data_layout.pointer_size().bits() as u32;
+        let builtins = Builtins {
+            slice_len: tcx.lang_items().slice_len_fn().map(&path),
+            from: tcx.get_diagnostic_item(rustc_span::Symbol::intern("from_fn")).map(path),
+        };
         Self(
             local
                 .iter()
@@ -55,7 +65,7 @@ impl Subjects {
                 .map(|(fun, path)| Subject {
                     path: path.clone(),
                     fun: fun.clone(),
-                    slice_len: slice_len.clone(),
+                    builtins: builtins.clone(),
                     word_bits,
                     model: Mutex::new(None),
                 })
@@ -68,7 +78,7 @@ impl Subjects {
         for subject in self.0.iter().filter(|s| bucket.contains(&s.fun)) {
             if let Some(f) = krate.functions.iter().find(|f| f.x.name == subject.fun) {
                 subject.model.lock().expect("SST capture failed").get_or_insert_with(|| {
-                    proof::encode(ctx, subject.word_bits, f, subject.slice_len.as_ref())
+                    proof::encode(ctx, subject.word_bits, f, &subject.builtins)
                 });
             }
         }
@@ -89,13 +99,20 @@ impl Subjects {
             return Err("word size changed after erasure".into());
         }
         let mut decls = model.decls.clone();
-        let executable = executable::encode(tcx, tcx.optimized_mir(id), model, &mut decls)?;
+        let (executable, division_width) =
+            executable::encode(tcx, tcx.optimized_mir(id), model, &mut decls)?;
         let message = Arc::new(AirMessageInterface {});
         let local = Arc::new(decls);
         let query = |assertion: Stmt| Arc::new(QueryX { local: local.clone(), assertion });
-        let check = |query: Query| {
+        let check = |query: Query, generalization: bool| {
             let mut ctx = Context::new(message.clone(), args.solver);
             ctx.require_decision();
+            // Only validity can help us on the stronger query. A model
+            // could be spurious; let Z3 preprocess the entire problem
+            // instead of putting it in incremental mode for diagnostics.
+            if generalization {
+                ctx.set_single_check_query();
+            }
             // Neither the bit-vector operations nor immutable array selectors
             // need quantifier heuristics.
             if args.solver == SmtSolver::Cvc5 {
@@ -130,7 +147,7 @@ impl Subjects {
         if let Some(pre) = &model.pre {
             let mut witness = program.clone();
             witness.push(assertion("inhabited domain", mk_not(pre)));
-            if check(query(block(witness)))?.is_none() {
+            if check(query(block(witness)), false)?.is_none() {
                 return Err("empty input domain".into());
             }
             program.push(Arc::new(StmtX::Assume(pre.clone())));
@@ -138,12 +155,12 @@ impl Subjects {
         program.push(model.body.clone());
         program.push(executable);
         let exact = query(block(program));
-        if let Some(stronger) = abstract_words(&exact, subject.word_bits)
-            && let Ok(None) = check(stronger)
+        if let Some(bits) = division_width
+            && let Ok(None) = check(abstract_words(&exact, bits), true)
         {
             return Ok(());
         }
-        match check(exact)? {
+        match check(exact, false)? {
             Some(why) => Err(why),
             None => Ok(()),
         }
@@ -156,9 +173,8 @@ impl Subjects {
 /// operator is one such interpretation. AIR checks the word signatures; a
 /// width mismatch or a spurious counterexample falls back to the exact query.
 /// Never use this generalization to establish an inhabited input domain.
-fn abstract_words(query: &Query, bits: u32) -> Option<Query> {
+fn abstract_words(query: &Query, bits: u32) -> Query {
     let mut names = BTreeSet::new();
-    let mut symbolic_divisor = false;
     let assertion = air::rewrite_exprs(&query.assertion, &mut |expr| {
         let ExprX::Binary(op, x, y) = &**expr else { return expr.clone() };
         let name = match op {
@@ -169,21 +185,15 @@ fn abstract_words(query: &Query, bits: u32) -> Option<Query> {
             BinaryOp::BitSRem => "check%srem",
             _ => return expr.clone(),
         };
-        if *op != BinaryOp::BitMul && !matches!(&**y, ExprX::Const(_)) {
-            symbolic_divisor = true;
-        }
         names.insert(name);
         Arc::new(ExprX::Apply(Arc::new(name.into()), Arc::new(vec![x.clone(), y.clone()])))
     });
-    if !symbolic_divisor {
-        return None;
-    }
     let mut local = query.local.as_ref().clone();
     let domain = Arc::new(vec![bv_typ(bits); 2]);
     for name in names {
         local.push(Arc::new(DeclX::Fun(Arc::new(name.into()), domain.clone(), bv_typ(bits))));
     }
-    Some(Arc::new(QueryX { local: Arc::new(local), assertion }))
+    Arc::new(QueryX { local: Arc::new(local), assertion })
 }
 
 struct Inputs {

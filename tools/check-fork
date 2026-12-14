@@ -45,6 +45,8 @@ file="$here/translation.rs"
     --check-translation remainder --check-translation selected --check-translation divrem \
     --check-translation transfer --check-translation raise --check-translation last
 "$scratch/translation"
+# rustc inlines primitive From conversions in optimized MIR.
+"$verus" --no-cheating --check-plain --check-translation wide_quotient -C opt-level=3 "$file"
 reject 'return different values' "$file" --check-translation drift
 reject 'return different values' "$file" --check-translation wrong_second
 reject 'different final contents of argument 1' "$file" --check-translation lost_write

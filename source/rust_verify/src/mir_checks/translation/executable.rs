@@ -126,6 +126,7 @@ struct Encoder<'tcx> {
     body: &'tcx Body<'tcx>,
     bounds: Vec<Stmt>,
     memory: Memory,
+    division_width: Option<u32>,
 }
 
 impl<'tcx> Encoder<'tcx> {
@@ -218,6 +219,9 @@ impl<'tcx> Encoder<'tcx> {
         let x = self.operand(lhs)?;
         let y = self.operand(rhs)?;
         let typ = self.typ(lhs)?;
+        if matches!(op, BinOp::Div | BinOp::Rem) && !matches!(rhs, Operand::Constant(_)) {
+            self.division_width.get_or_insert(typ.width()?);
+        }
         let signed = typ.signed();
         let air = match op {
             BinOp::Eq => return Ok(mk_eq(&x, &y)),
@@ -439,8 +443,9 @@ pub(super) fn encode<'tcx>(
     body: &'tcx Body<'tcx>,
     model: &Model,
     decls: &mut Vec<Decl>,
-) -> Check<Stmt> {
-    let mut encoder = Encoder { tcx, body, bounds: Vec::new(), memory: Memory::new("mir") };
+) -> Check<(Stmt, Option<u32>)> {
+    let mut encoder =
+        Encoder { tcx, body, bounds: Vec::new(), memory: Memory::new("mir"), division_width: None };
     let word_bits = tcx.data_layout.pointer_size().bits() as u32;
     let mut program = vec![];
     let output = match body.return_ty().kind() {
@@ -522,5 +527,5 @@ pub(super) fn encode<'tcx>(
     let mut init = Vec::new();
     encoder.memory.setup(word_bits, decls, &mut init);
     init.extend(program);
-    Ok(block(init))
+    Ok((block(init), encoder.division_width))
 }

@@ -3,16 +3,16 @@
 
 use super::memory::Memory;
 use super::{
-    Access, Check, Input, Model, Scalar, Shape, assertion, assign, block, branch, input, length,
-    length_var, probe, result, var,
+    Access, Builtins, Check, Input, Model, Scalar, Shape, assertion, assign, block, branch, input,
+    length, length_var, probe, result, var,
 };
 use air::ast::{BinaryOp as Bin, DeclX, Expr, ExprX, Stmt, StmtX};
 use air::ast_util::{bv_typ, ident_var, mk_and, mk_bit_vec, mk_false};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use vir::ast::{
-    ArchWordBits, Dt, IntRange, Mode, Path, Primitive, SpannedTyped, Typ, TypDecoration, TypX,
-    UnaryOp, VarIdent,
+    ArchWordBits, Dt, IntRange, Mode, Primitive, SpannedTyped, Typ, TypDecoration, TypX, UnaryOp,
+    VarIdent,
 };
 use vir::bitvector_to_air::MachineEncoder;
 use vir::context::Ctx;
@@ -26,7 +26,8 @@ struct Encoder<'a> {
     word_bits: u32,
     machine: MachineEncoder,
     output: &'a [Typ],
-    slice_len: Option<&'a Path>,
+    builtins: &'a Builtins,
+    proof_integers: HashSet<VarIdent>,
     arguments: HashMap<VarIdent, (usize, Input)>,
     memory: Memory,
 }
@@ -111,6 +112,12 @@ impl Encoder<'_> {
     fn normalize(&self, exp: &Exp) -> Check<Exp> {
         vir::map_exp_visitor_result(exp, &mut |e| {
             let node = match &e.x {
+                ExpX::Var(id) if self.proof_integers.contains(id) => {
+                    return Err(vir::messages::error(
+                        &e.span,
+                        "proof integer in executable expression",
+                    ));
+                }
                 ExpX::Unary(UnaryOp::MutRefCurrent, inner) => {
                     let ExpX::Var(id) = &inner.x else {
                         return Err(vir::messages::error(&e.span, "indirect mutable borrow"));
@@ -130,7 +137,7 @@ impl Encoder<'_> {
                 }
                 ExpX::Call(CallFun::Fun(fun, None), _, args)
                     if args.len() == 1
-                        && self.slice_len.is_some_and(|p| {
+                        && self.builtins.slice_len.as_ref().is_some_and(|p| {
                             *fun == vir::def::autospec_return_clause_spec_fn_name(p)
                                 || *fun == vir::def::fn_slice_len()
                         }) =>
@@ -171,6 +178,7 @@ impl Encoder<'_> {
 
     fn write(&mut self, dest: &Exp, value: &Exp) -> Check<Stmt> {
         match &dest.x {
+            ExpX::VarLoc(local) if self.proof_integers.contains(local) => Ok(block(vec![])),
             ExpX::VarLoc(local) => self.store(name(local), &dest.typ, value),
             ExpX::Unary(UnaryOp::MutRefCurrent, base) => {
                 let ExpX::VarLoc(id) = &base.x else {
@@ -244,12 +252,24 @@ impl Encoder<'_> {
                 dest,
                 body: None,
                 ..
-            } if self.slice_len == Some(&fun.path) && args.len() == 1 && dest.len() == 1 => {
-                let i = self.slice(&args[0])?;
-                let ExpX::VarLoc(id) = &dest[0].dest.x else {
-                    return Err("indirect slice length destination".into());
+            } if args.len() == 1 && dest.len() == 1 => {
+                let dst = &dest[0].dest;
+                let ExpX::VarLoc(id) = &dst.x else {
+                    return Err("indirect builtin destination".into());
                 };
-                Ok(assign(name(id), ident_var(&length(i))))
+                if self.builtins.slice_len.as_ref() == Some(&fun.path) {
+                    let i = self.slice(&args[0])?;
+                    return Ok(assign(name(id), ident_var(&length(i))));
+                }
+                // Only rustc's From between primitive integers. store
+                // separately proves that the conversion is lossless.
+                if self.builtins.from.as_ref() == Some(&fun.path)
+                    && self.scalar(&args[0].typ)? != Scalar::Bool
+                    && self.scalar(&dst.typ)? != Scalar::Bool
+                {
+                    return self.store(name(id), &dst.typ, &args[0]);
+                }
+                Err("unsupported SST call in translation check".into())
             }
             StmX::Fuel(..) => Ok(block(vec![])),
             StmX::Assign { lhs, rhs } => {
@@ -274,7 +294,7 @@ pub(super) fn encode(
     ctx: &Ctx,
     word_bits: u32,
     func: &FunctionSst,
-    slice_len: Option<&Path>,
+    builtins: &Builtins,
 ) -> Check<Model> {
     if let ArchWordBits::Exactly(n) = ctx.global.arch
         && n != word_bits
@@ -300,7 +320,8 @@ pub(super) fn encode(
         word_bits,
         machine: MachineEncoder::new(word_bits),
         output: components,
-        slice_len,
+        builtins,
+        proof_integers: HashSet::new(),
         arguments: HashMap::new(),
         memory: Memory::new("sst"),
     };
@@ -311,7 +332,11 @@ pub(super) fn encode(
     let mut premises = vec![];
     let mut params = HashSet::new();
     for d in code.local_decls.iter() {
-        if !matches!(d.kind, LocalDeclKind::Return | LocalDeclKind::Param { .. }) {
+        // Int and nat cannot exist at run time. Ignore their definitions
+        // only if the executable slice never reads them.
+        if matches!(&*d.typ, TypX::Int(IntRange::Int | IntRange::Nat)) {
+            encoder.proof_integers.insert(d.ident.clone());
+        } else if !matches!(d.kind, LocalDeclKind::Return | LocalDeclKind::Param { .. }) {
             decls.push(var(name(&d.ident), encoder.scalar(&d.typ)?));
         }
     }
