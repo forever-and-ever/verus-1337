@@ -6,6 +6,19 @@ use cargo_verus::{
     },
 };
 
+// Cargo config can put the target directory outside the fixture.
+fn partial_target(cwd: &std::path::Path, root: &std::path::Path) -> String {
+    cargo_metadata::MetadataCommand::new()
+        .current_dir(cwd)
+        .manifest_path(root.join("Cargo.toml"))
+        .no_deps()
+        .exec()
+        .expect("cargo metadata")
+        .target_directory
+        .join("verus-partial")
+        .into_string()
+}
+
 #[test]
 fn crate_optin_manifest() {
     let crate_name = "foo";
@@ -31,12 +44,11 @@ fn crate_optin_manifest() {
         panic!("expected `ExecutionPlan::RunCargo`");
     };
 
-    let target_dir = package_dir.join("target").join("verus-partial");
-    let target_dir = target_dir.to_str().expect("target dir to string");
+    let target_dir = partial_target(temp_dir.path(), &package_dir);
 
     assert_eq!(
         cargo_plan.args,
-        ["check", "--manifest-path", manifest_path, "--target-dir", target_dir],
+        ["check", "--manifest-path", manifest_path, "--target-dir", &target_dir],
     );
 
     cargo_plan.assert_env_has(RUSTC_WRAPPER);
@@ -86,12 +98,11 @@ fn workspace_manifest() {
         panic!("expected `ExecutionPlan::RunCargo`");
     };
 
-    let target_dir = workspace_dir.join("target").join("verus-partial");
-    let target_dir = target_dir.to_str().expect("target dir to string");
+    let target_dir = partial_target(temp_dir.path(), &workspace_dir);
 
     assert_eq!(
         cargo_plan.args,
-        ["check", "--manifest-path", manifest_path, "--target-dir", target_dir],
+        ["check", "--manifest-path", manifest_path, "--target-dir", &target_dir],
     );
 
     cargo_plan.assert_env_has(RUSTC_WRAPPER);
@@ -146,10 +157,9 @@ fn workspace_package_hasdeps() {
         panic!("expected `ExecutionPlan::RunCargo`");
     };
 
-    let target_dir = workspace_dir.join("target").join("verus-partial");
-    let target_dir = target_dir.to_str().expect("target dir to string");
+    let target_dir = partial_target(&workspace_dir, &workspace_dir);
 
-    assert_eq!(cargo_plan.args, ["check", "--target-dir", target_dir, "--package", hasdeps],);
+    assert_eq!(cargo_plan.args, ["check", "--target-dir", &target_dir, "--package", hasdeps],);
 
     cargo_plan.assert_env_has(RUSTC_WRAPPER);
     cargo_plan.assert_env_sets(CARGO_DEFAULT_LIB_METADATA, "verus-VerusVersion");
