@@ -1,0 +1,350 @@
+//! Lower typed, optimized rustc MIR directly to fixed-width AIR operations.
+//! Acyclic CFGs need only one reachability bit per block. No path sampling or
+//! loop unrolling. The success edge of a Rust assert is taken only after
+//! proving its predicate, so unwinding cannot mask an inequivalent result.
+
+use super::{Check, Model, RESULT, Scalar, assertion, assign, block, branch, input, var};
+use air::ast::{BinaryOp as Bin, Decl, Expr, ExprX, Ident, Stmt, UnaryOp as Un};
+use air::ast_util::{
+    ident_var, mk_and, mk_bit_vec, mk_const_bool, mk_eq, mk_false, mk_implies, mk_ite, mk_not,
+    mk_or, mk_true, mk_xor, str_var,
+};
+use rustc_middle::mir::{
+    BasicBlock, BinOp, Body, CastKind, Local, Operand, Place, PlaceElem, RETURN_PLACE, Rvalue,
+    START_BLOCK, StatementKind, TerminatorKind, UnOp, traversal,
+};
+use rustc_middle::ty::{Ty, TyCtxt, TyKind};
+use std::collections::HashSet;
+use std::sync::Arc;
+
+impl Scalar {
+    fn rust(tcx: TyCtxt<'_>, ty: Ty<'_>) -> Check<Self> {
+        let word = tcx.data_layout.pointer_size().bits();
+        match ty.kind() {
+            TyKind::Bool => Ok(Self::Bool),
+            TyKind::Uint(u) => Ok(Self::Unsigned(u.bit_width().unwrap_or(word) as u32)),
+            TyKind::Int(i) => Ok(Self::Signed(i.bit_width().unwrap_or(word) as u32)),
+            _ => Err(format!("unsupported MIR type {ty}")),
+        }
+    }
+
+    fn width(self) -> Check<u32> {
+        match self {
+            Self::Bool => Err("expected an integer operand".into()),
+            Self::Signed(w) | Self::Unsigned(w) => Ok(w),
+        }
+    }
+
+    fn signed(self) -> bool {
+        matches!(self, Self::Signed(_))
+    }
+
+    fn constant(self, n: u128) -> Expr {
+        match self {
+            Self::Bool => mk_const_bool(n != 0),
+            Self::Signed(w) | Self::Unsigned(w) => mk_bit_vec(n, w),
+        }
+    }
+
+    fn cast(self, value: &Expr, width: u32) -> Expr {
+        let w = match self {
+            Self::Bool => return mk_ite(value, &mk_bit_vec(1, width), &mk_bit_vec(0, width)),
+            Self::Signed(w) | Self::Unsigned(w) => w,
+        };
+        if w == width {
+            value.clone()
+        } else if w > width {
+            unary(Un::BitExtract(width - 1, 0), value)
+        } else if self.signed() {
+            unary(Un::BitSignExtend(width - w), value)
+        } else {
+            unary(Un::BitZeroExtend(width - w), value)
+        }
+    }
+}
+
+fn unary(op: Un, x: &Expr) -> Expr {
+    Arc::new(ExprX::Unary(op, x.clone()))
+}
+
+fn binary(op: Bin, x: &Expr, y: &Expr) -> Expr {
+    Arc::new(ExprX::Binary(op, x.clone(), y.clone()))
+}
+
+fn local(id: Local) -> Ident {
+    Arc::new(format!("mir%{}", id.index()))
+}
+
+fn field(id: Local, i: usize) -> Ident {
+    Arc::new(format!("mir%{}%{i}", id.index()))
+}
+
+fn reached(block: BasicBlock) -> Ident {
+    Arc::new(format!("at%{}", block.index()))
+}
+
+fn place(p: Place<'_>) -> Check<Ident> {
+    match p.projection.as_slice() {
+        [] => Ok(local(p.local)),
+        [PlaceElem::Field(i, _)] => Ok(field(p.local, i.index())),
+        _ => Err(format!("unsupported MIR place {p:?}")),
+    }
+}
+
+struct Encoder<'tcx> {
+    tcx: TyCtxt<'tcx>,
+    body: &'tcx Body<'tcx>,
+}
+
+impl<'tcx> Encoder<'tcx> {
+    fn typ(&self, op: &Operand<'tcx>) -> Check<Scalar> {
+        Scalar::rust(self.tcx, op.ty(&self.body.local_decls, self.tcx))
+    }
+
+    fn operand(&self, op: &Operand<'tcx>) -> Check<Expr> {
+        match op {
+            Operand::Copy(p) | Operand::Move(p) => Ok(ident_var(&place(*p)?)),
+            Operand::Constant(c) => {
+                let bits = c
+                    .const_
+                    .try_eval_bits(self.tcx, self.body.typing_env(self.tcx))
+                    .ok_or("could not evaluate MIR constant")?;
+                Ok(self.typ(op)?.constant(bits))
+            }
+            _ => Err("unsupported MIR operand".into()),
+        }
+    }
+
+    fn binary(&self, op: BinOp, lhs: &Operand<'tcx>, rhs: &Operand<'tcx>) -> Check<Expr> {
+        let x = self.operand(lhs)?;
+        let y = self.operand(rhs)?;
+        let typ = self.typ(lhs)?;
+        let signed = typ.signed();
+        let air = match op {
+            BinOp::Eq => return Ok(mk_eq(&x, &y)),
+            BinOp::Ne => return Ok(mk_not(&mk_eq(&x, &y))),
+            _ if typ == Scalar::Bool => {
+                return Ok(match op {
+                    BinOp::BitXor => mk_xor(&x, &y),
+                    BinOp::BitAnd => mk_and(&vec![x, y]),
+                    BinOp::BitOr => mk_or(&vec![x, y]),
+                    BinOp::Lt => mk_and(&vec![mk_not(&x), y]),
+                    BinOp::Gt => mk_and(&vec![x, mk_not(&y)]),
+                    BinOp::Le => mk_implies(&x, &y),
+                    BinOp::Ge => mk_implies(&y, &x),
+                    _ => return Err("unsupported boolean operation".into()),
+                });
+            }
+            BinOp::Lt => {
+                if signed {
+                    Bin::BitSLt
+                } else {
+                    Bin::BitULt
+                }
+            }
+            BinOp::Gt => {
+                if signed {
+                    Bin::BitSGt
+                } else {
+                    Bin::BitUGt
+                }
+            }
+            BinOp::Le => {
+                if signed {
+                    Bin::BitSLe
+                } else {
+                    Bin::BitULe
+                }
+            }
+            BinOp::Ge => {
+                if signed {
+                    Bin::BitSGe
+                } else {
+                    Bin::BitUGe
+                }
+            }
+            BinOp::BitXor => Bin::BitXor,
+            BinOp::BitAnd => Bin::BitAnd,
+            BinOp::BitOr => Bin::BitOr,
+            BinOp::Add => Bin::BitAdd,
+            BinOp::Sub => Bin::BitSub,
+            BinOp::Mul => Bin::BitMul,
+            BinOp::Div => {
+                if signed {
+                    Bin::BitSDiv
+                } else {
+                    Bin::BitUDiv
+                }
+            }
+            BinOp::Rem => {
+                if signed {
+                    Bin::BitSRem
+                } else {
+                    Bin::BitURem
+                }
+            }
+            BinOp::Shl | BinOp::Shr => {
+                let w = typ.width()?;
+                let count = self.typ(rhs)?.cast(&y, w);
+                // Rustc emits a separate Assert when overflow checks are enabled.
+                let count = binary(Bin::BitAnd, &count, &mk_bit_vec(w - 1, w));
+                let shift = if op == BinOp::Shl {
+                    Bin::Shl
+                } else if signed {
+                    Bin::AShr
+                } else {
+                    Bin::LShr
+                };
+                return Ok(binary(shift, &x, &count));
+            }
+            _ => return Err(format!("unsupported MIR operation {op:?}")),
+        };
+        Ok(binary(air, &x, &y))
+    }
+
+    fn assignment(&self, dest: Place<'tcx>, value: &Rvalue<'tcx>) -> Check<Stmt> {
+        let expr = match value {
+            Rvalue::Use(op, _) => self.operand(op)?,
+            Rvalue::Cast(CastKind::IntToInt, op, ty) => {
+                self.typ(op)?.cast(&self.operand(op)?, Scalar::rust(self.tcx, *ty)?.width()?)
+            }
+            Rvalue::UnaryOp(op, arg) => {
+                let x = self.operand(arg)?;
+                match op {
+                    UnOp::Not if self.typ(arg)? == Scalar::Bool => mk_not(&x),
+                    UnOp::Not => unary(Un::BitNot, &x),
+                    UnOp::Neg => unary(Un::BitNeg, &x),
+                    _ => return Err("unsupported MIR unary operation".into()),
+                }
+            }
+            Rvalue::BinaryOp(op, args) => {
+                let (x, y) = &**args;
+                let op = match op {
+                    BinOp::AddWithOverflow => Bin::BitAdd,
+                    BinOp::SubWithOverflow => Bin::BitSub,
+                    BinOp::MulWithOverflow => Bin::BitMul,
+                    _ => return Ok(assign(place(dest)?, self.binary(*op, x, y)?)),
+                };
+                let dst = dest.as_local().ok_or("expected an overflow pair")?;
+                if [x, y].iter().any(|p| p.place().is_some_and(|p| p.local == dst)) {
+                    return Err("overlapping overflow pair".into());
+                }
+                let t = self.typ(x)?;
+                let w = t.width()?;
+                let wide = if op == Bin::BitMul { 2 * w } else { w + 1 };
+                let x = self.operand(x)?;
+                let y = self.operand(y)?;
+                let low = binary(op.clone(), &x, &y);
+                let exact = binary(op, &t.cast(&x, wide), &t.cast(&y, wide));
+                let overflow = mk_not(&mk_eq(&exact, &t.cast(&low, wide)));
+                return Ok(block(vec![
+                    assign(field(dst, 0), low),
+                    assign(field(dst, 1), overflow),
+                ]));
+            }
+            _ => return Err("unsupported MIR rvalue".into()),
+        };
+        Ok(assign(place(dest)?, expr))
+    }
+
+    fn terminator(
+        &self,
+        term: &TerminatorKind<'tcx>,
+        work: &mut HashSet<BasicBlock>,
+    ) -> Check<Stmt> {
+        let mut edge = |bb, condition| {
+            work.insert(bb);
+            let flag = reached(bb);
+            assign(flag.clone(), mk_or(&vec![ident_var(&flag), condition]))
+        };
+        match term {
+            TerminatorKind::Goto { target } => Ok(edge(*target, mk_true())),
+            TerminatorKind::SwitchInt { discr, targets } => {
+                let typ = self.typ(discr)?;
+                let value = self.operand(discr)?;
+                let mut taken = vec![];
+                let mut arms = vec![];
+                for (n, bb) in targets.iter() {
+                    let condition = mk_eq(&value, &typ.constant(n));
+                    taken.push(condition.clone());
+                    arms.push(edge(bb, condition));
+                }
+                arms.push(edge(targets.otherwise(), mk_not(&mk_or(&taken))));
+                Ok(block(arms))
+            }
+            TerminatorKind::Assert { cond, expected, target, .. } => {
+                let value = self.operand(cond)?;
+                Ok(block(vec![
+                    assertion(
+                        "executable MIR can panic",
+                        if *expected { value } else { mk_not(&value) },
+                    ),
+                    edge(*target, mk_true()),
+                ]))
+            }
+            TerminatorKind::Return => Ok(assertion(
+                "SST and executable MIR return different values",
+                mk_eq(&str_var(RESULT), &ident_var(&local(RETURN_PLACE))),
+            )),
+            TerminatorKind::Unreachable => Ok(assertion("reached unreachable MIR", mk_false())),
+            _ => Err("unsupported MIR control flow (expected loop-free scalar code)".into()),
+        }
+    }
+}
+
+pub(super) fn encode<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &'tcx Body<'tcx>,
+    model: &Model,
+    decls: &mut Vec<Decl>,
+) -> Check<Stmt> {
+    let encoder = Encoder { tcx, body };
+    let mut program = vec![];
+    if body.arg_count != model.inputs.len() || Scalar::rust(tcx, body.return_ty())? != model.output
+    {
+        return Err("function signature changed after erasure".into());
+    }
+    for (id, decl) in body.local_decls.iter_enumerated() {
+        match decl.ty.kind() {
+            TyKind::Tuple(fields) if fields.len() == 2 && fields[1].is_bool() => {
+                for (i, ty) in fields.iter().enumerate() {
+                    decls.push(var(field(id, i), Scalar::rust(tcx, ty)?));
+                }
+            }
+            _ => decls.push(var(local(id), Scalar::rust(tcx, decl.ty)?)),
+        }
+    }
+    for (n, arg) in body.args_iter().enumerate() {
+        if Scalar::rust(tcx, body.local_decls[arg].ty)? != model.inputs[n] {
+            return Err(format!("type of argument {} changed after erasure", n + 1));
+        }
+        program.push(assign(local(arg), ident_var(&input(n))));
+    }
+    for id in body.basic_blocks.indices() {
+        decls.push(var(reached(id), Scalar::Bool));
+        program.push(assign(reached(id), mk_const_bool(id == START_BLOCK)));
+    }
+    let mut work = HashSet::from([START_BLOCK]);
+    for (id, data) in traversal::reverse_postorder(body) {
+        if !work.remove(&id) {
+            continue; // cleanup after a panic: ruled out at the source of the edge
+        }
+        let mut items = vec![];
+        for stmt in &data.statements {
+            match &stmt.kind {
+                StatementKind::Assign(pair) => items.push(encoder.assignment(pair.0, &pair.1)?),
+                StatementKind::StorageLive(_)
+                | StatementKind::StorageDead(_)
+                | StatementKind::Nop
+                | StatementKind::Coverage(_) => {}
+                _ => return Err("unsupported MIR statement".into()),
+            }
+        }
+        items.push(encoder.terminator(&data.terminator().kind, &mut work)?);
+        program.push(branch(ident_var(&reached(id)), block(items), block(vec![])));
+    }
+    if !work.is_empty() {
+        return Err("MIR cycle or unvisited edge".into());
+    }
+    Ok(block(program))
+}

@@ -339,6 +339,7 @@ pub struct Verifier {
     /// Each local function's path as rustc prints it (`def_path_str`), which, unlike the
     /// name Verus reports, tells apart e.g. the methods of two impls of one trait for one type
     pub func_def_paths: HashMap<Fun, String>,
+    pub(crate) translations: crate::mir_checks::Subjects,
     /// Errors to report after verification has run
     deferred_errors: Arc<Mutex<Vec<VirErr>>>,
 
@@ -544,6 +545,7 @@ impl Verifier {
 
             dep_tracker: if via_cargo_args.is_some() { Some(dep_tracker) } else { None },
             via_cargo_args,
+            translations: Default::default(),
             import_virs_via_cargo: None,
             export_vir_path_via_cargo: None,
             compile,
@@ -593,6 +595,7 @@ impl Verifier {
             func_def_paths: HashMap::new(),
             deferred_errors: Arc::new(Mutex::new(Vec::new())),
 
+            translations: self.translations.clone(),
             via_cargo_args: self.via_cargo_args.clone(),
             dep_tracker: None,
             import_virs_via_cargo: self.import_virs_via_cargo.clone(),
@@ -1135,7 +1138,23 @@ impl Verifier {
         format!("{}{}{}{}", rerun_msg, count_msg, expand_msg, suffix,)
     }
 
-    fn set_rlimit(air_context: &mut air::context::Context, rlimit: f32) {
+    pub(crate) fn check_solver_version(
+        air_context: &mut air::context::Context,
+        args: &crate::config::ArgsX,
+    ) {
+        if args.solver_version_check {
+            air_context.set_expected_solver_version(match args.solver {
+                air::context::SmtSolver::Z3 => {
+                    cargo_verus_toolchains::external_deps::Z3_VERSION.to_string()
+                }
+                air::context::SmtSolver::Cvc5 => {
+                    cargo_verus_toolchains::external_deps::CVC5_VERSION.to_string()
+                }
+            });
+        }
+    }
+
+    pub(crate) fn set_rlimit(air_context: &mut air::context::Context, rlimit: f32) {
         let per_second = match air_context.get_solver() {
             air::context::SmtSolver::Z3 => RLIMIT_PER_SECOND_Z3,
             air::context::SmtSolver::Cvc5 => RLIMIT_PER_SECOND_CVC5,
@@ -1381,16 +1400,7 @@ impl Verifier {
         // query results during verification).
         air_context.set_observers(ctx.air_observer.clone(), ctx.query_result_observer.clone());
 
-        if self.args.solver_version_check {
-            air_context.set_expected_solver_version(match self.args.solver {
-                air::context::SmtSolver::Z3 => {
-                    cargo_verus_toolchains::external_deps::Z3_VERSION.to_string()
-                }
-                air::context::SmtSolver::Cvc5 => {
-                    cargo_verus_toolchains::external_deps::CVC5_VERSION.to_string()
-                }
-            });
-        }
+        Self::check_solver_version(&mut air_context, &self.args);
 
         let mut spunoff_time_smt_init = Duration::ZERO;
         let mut spunoff_time_smt_run = Duration::ZERO;
@@ -2007,6 +2017,7 @@ impl Verifier {
             &self.get_bucket(bucket_id).funs,
             &pruned_krate,
         )?;
+        self.translations.capture(&ctx, &krate_sst, &self.get_bucket(bucket_id).funs);
         if self.args.log_all || self.args.log_args.log_vir_sst {
             let mut file =
                 self.create_log_file(Some(&bucket_id), crate::config::VIR_SST_FILE_SUFFIX)?;
@@ -2859,7 +2870,8 @@ impl Verifier {
         }
 
         self.vir_crate = Some(merged_crate.clone());
-        if self.args.output_json {
+        let requested = &self.args.mir_checks.check_translation;
+        if self.args.output_json || !requested.is_empty() {
             let map = ctxt.name_def_id_map.borrow();
             for function in merged_crate.functions.iter() {
                 let fun = &function.x.name;
@@ -2869,6 +2881,10 @@ impl Verifier {
                     }
                 }
             }
+        }
+        if !requested.is_empty() {
+            self.translations =
+                crate::mir_checks::Subjects::new(tcx, requested, &self.func_def_paths);
         }
         self.warning_ctx = Some(query.get_updated_warning_ctx().map_err(map_query_err)?);
 

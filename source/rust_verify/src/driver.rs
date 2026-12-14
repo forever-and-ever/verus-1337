@@ -117,7 +117,7 @@ This would avoid the complex interleaving above and avoid needing to use lifetim
 for all functions (it would only be needed for functions with tracked data in proof code).
 */
 struct CompilerCallbacksEraseMacro<'a> {
-    pending: Option<&'a crate::mir_checks::Checks>,
+    pending: Option<crate::mir_checks::Session<'a>>,
     pub do_compile: bool,
     pub override_stability: bool,
     pub second_pass_dep_info: Option<std::path::PathBuf>,
@@ -188,10 +188,10 @@ pub(crate) fn run_with_erase_macro_compile(
     mut rustc_args: Vec<String>,
     do_compile: bool,
     vstd: Vstd,
-    checks: &crate::mir_checks::Checks,
+    pending: Option<crate::mir_checks::Session<'_>>,
 ) -> Result<Option<std::path::PathBuf>, ()> {
     let mut callbacks = CompilerCallbacksEraseMacro {
-        pending: checks.requested().then_some(checks),
+        pending,
         do_compile,
         override_stability: matches!(vstd, Vstd::IsCore | Vstd::ImportedViaCore),
         second_pass_dep_info: None,
@@ -362,7 +362,7 @@ pub fn run(
             rustc_args,
             do_compile,
             verifier.args.vstd,
-            &verifier.args.mir_checks,
+            crate::mir_checks::Session::for_verifier(&verifier),
         )
     } else {
         Ok(None)

@@ -25,3 +25,13 @@ reject 'still held at suspension' "$file" --check-custody double@1=released
 reject 'dropped before suspension' "$file" --check-custody unlock@1=held
 reject 'untracked transfer' "$file" --check-custody leak@1
 reject 'untracked transfer' "$file" --check-custody replace@1
+
+file="$here/translation.rs"
+"$verus" --no-cheating --compile "$file" -o "$scratch/translation" \
+    --check-translation distance --check-translation scaled \
+    --check-translation remainder --check-translation selected
+"$scratch/translation"
+reject 'return different values' "$file" --check-translation drift
+reject 'MIR can panic' "$file" --check-translation panic_only
+reject 'empty input domain' "$file" --check-translation vacuous
+reject 'expected machine integer or bool' "$file" --check-translation pointer

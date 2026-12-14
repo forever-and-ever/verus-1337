@@ -123,6 +123,72 @@ fn make_query(
     (query, error)
 }
 
+/// A single, target-specialized bit-vector namespace for a translation check.
+/// Variables introduced by the prover (e.g. an unspecified result on division
+/// by zero) must remain fresh and universally quantified across expressions.
+pub struct MachineEncoder(State);
+
+impl MachineEncoder {
+    pub fn new(word_bits: u32) -> Self {
+        Self(State {
+            arch: ArchWordBits::Exactly(word_bits),
+            decls: vec![],
+            scope_map: ScopeMap::new(),
+            id_idx: 0,
+        })
+    }
+
+    pub fn variables(&self) -> &[(Ident, air::ast::Typ)] {
+        &self.0.decls
+    }
+
+    /// The ABI fixes the output width. Return a separate obligation that
+    /// fitting the mathematical result into that width is lossless; silently
+    /// clipping here would hide translation errors.
+    pub fn encode(&mut self, ctx: &Ctx, exp: &Exp, dest: &Typ) -> Result<(Expr, Expr), VirErr> {
+        // The general prover also handles binders, heap operations and
+        // internal proof terms. None has a place in a scalar ABI comparison.
+        if !machine_term(exp) {
+            return Err(error(&exp.span, "unsupported expression in scalar translation"));
+        }
+        let value = bv_exp_to_expr(ctx, &mut self.0, exp)?;
+        let target = bv_typ_for_vir_typ(&mut self.0, &exp.span, dest)?;
+        if target == value.bv_typ {
+            return Ok((value.expr, air::ast_util::mk_true()));
+        }
+        let (width, _) = target.expect_bv(&exp.span)?;
+        let (old, extend) = value.bv_typ.expect_bv(&exp.span)?;
+        let expr = extend_or_trunc(&value.expr, extend, old, width);
+        let fixed = BvExpr { expr: expr.clone(), bv_typ: target };
+        let (a, b) = make_same_bv_typ(&exp.span, value, fixed)?;
+        Ok((expr, air::ast_util::mk_eq(&a.expr, &b.expr)))
+    }
+}
+
+fn machine_term(exp: &Exp) -> bool {
+    use crate::ast::Constant as Literal;
+    match &exp.x {
+        ExpX::Const(Literal::Bool(_) | Literal::Int(_)) | ExpX::Var(_) => true,
+        ExpX::Unary(UnaryOp::Clip { .. } | UnaryOp::BitNot(_) | UnaryOp::Not, x)
+        | ExpX::UnaryOpr(UnaryOpr::IntegerTypeBound(_), x) => machine_term(x),
+        ExpX::Binary(
+            BinaryOp::Eq
+            | BinaryOp::Ne
+            | BinaryOp::Arith(_)
+            | BinaryOp::Inequality(_)
+            | BinaryOp::Bitwise(_)
+            | BinaryOp::And
+            | BinaryOp::Or
+            | BinaryOp::Xor
+            | BinaryOp::Implies,
+            x,
+            y,
+        ) => machine_term(x) && machine_term(y),
+        ExpX::If(c, t, f) => machine_term(c) && machine_term(t) && machine_term(f),
+        _ => false,
+    }
+}
+
 fn bv_maybe_split(ctx: &Ctx, id_idx: &mut u64, exp: &Exp) -> Result<Vec<BvSpecialized>, VirErr> {
     // If the expression depends on the arch size *and* the arch size isn't specified,
     // then we run translation twice, once for 32-bit and once for 64-bit.
