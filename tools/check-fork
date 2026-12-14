@@ -50,3 +50,11 @@ file="$here/automation.rs"
 "$verus" --no-cheating --compile "$file" -o "$scratch/automation"
 "$scratch/automation"
 reject 'assertion failed' "$file"
+
+if [[ $(uname -m) == x86_64 ]]; then
+    file="$here/avx2.rs"
+    "$verus" --no-cheating --compile "$file" -o "$scratch/avx2"
+    "$scratch/avx2"
+    reject 'precondition not satisfied' "$file"
+    reject 'assertion failed' "$file" --cfg wrong_half
+fi

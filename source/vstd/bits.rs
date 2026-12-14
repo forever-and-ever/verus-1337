@@ -49,6 +49,28 @@ pub proof fn lemma_unsigned_int_max_is_pow2_minus_1()
     assert(0x1_0000_0000_0000_0000_0000_0000_0000_0000 == pow2(128)) by (compute);
 }
 
+/// Population count is additive across a cut at any bit position.
+pub proof fn lemma_count_ones_split(n: nat, k: nat)
+    ensures
+        nat_count_ones(n) == nat_count_ones(n % pow2(k)) + nat_count_ones(n / pow2(k)),
+    decreases k,
+{
+    reveal_with_fuel(nat_count_ones, 2);
+    if k == 0 {
+        assert(pow2(0) == 1) by (compute_only);
+    } else {
+        let j = (k - 1) as nat;
+        lemma_pow2_unfold(k);
+        lemma_pow2_pos(j);
+        lemma_mod_breakdown(n as int, 2, pow2(j) as int);
+        lemma_div_denominator(n as int, 2, pow2(j) as int);
+        lemma_count_ones_split(n / 2, j);
+        let low = n % pow2(k);
+        assert(low % 2 == n % 2);
+        assert(low / 2 == (n / 2) % pow2(j));
+    }
+}
+
 /// The number of 1 bits in the binary representation of `n`.
 pub open spec fn nat_count_ones(n: nat) -> nat
     decreases n,

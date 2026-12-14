@@ -42,6 +42,8 @@ pub mod arithmetic;
 pub mod array;
 pub mod atomic;
 pub mod atomic_ghost;
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+pub mod avx2;
 pub mod bits;
 pub mod bytes;
 pub mod calc_macro;
