@@ -924,7 +924,7 @@ where
     visitor.visit_exp(exp)
 }
 
-pub(crate) fn map_exp_visitor_result<F>(exp: &Exp, f: &mut F) -> Result<Exp, VirErr>
+pub fn map_exp_visitor_result<F>(exp: &Exp, f: &mut F) -> Result<Exp, VirErr>
 where
     F: FnMut(&Exp) -> Result<Exp, VirErr>,
 {

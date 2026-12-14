@@ -3,7 +3,11 @@
 //! loop unrolling. The success edge of a Rust assert is taken only after
 //! proving its predicate, so unwinding cannot mask an inequivalent result.
 
-use super::{Check, Input, Model, Scalar, assertion, assign, block, branch, input, result, var};
+use super::memory::Memory;
+use super::{
+    Access, Check, Input, Model, Scalar, Shape, assertion, assign, block, branch, input, length,
+    probe, result, var,
+};
 use air::ast::{BinaryOp as Bin, Decl, Expr, ExprX, Ident, Stmt, UnaryOp as Un};
 use air::ast_util::{
     ident_var, mk_and, mk_bit_vec, mk_const_bool, mk_eq, mk_false, mk_implies, mk_ite, mk_not,
@@ -11,7 +15,7 @@ use air::ast_util::{
 };
 use rustc_middle::mir::{
     AggregateKind, BasicBlock, BinOp, Body, CastKind, Local, Operand, Place, PlaceElem,
-    RETURN_PLACE, Rvalue, START_BLOCK, StatementKind, TerminatorKind, UnOp, traversal,
+    RETURN_PLACE, RawPtrKind, Rvalue, START_BLOCK, StatementKind, TerminatorKind, UnOp, traversal,
 };
 use rustc_middle::ty::consts::ConstExt;
 use rustc_middle::ty::{Ty, TyCtxt, TyKind};
@@ -20,11 +24,21 @@ use std::sync::Arc;
 
 impl Input {
     fn rust<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Check<Self> {
-        if let TyKind::Array(element, count) = ty.kind() {
-            let len = count.try_to_target_usize(tcx).ok_or("expected a fixed array length")?;
-            return Ok(Self::Array { element: Scalar::rust(tcx, *element)?, len });
-        }
-        Ok(Self::Scalar(Scalar::rust(tcx, ty)?))
+        let (access, ty) = match ty.kind() {
+            TyKind::Ref(_, ty, mutability) => {
+                (if mutability.is_mut() { Access::Unique } else { Access::Shared }, *ty)
+            }
+            _ => (Access::Value, ty),
+        };
+        let (shape, item) = match ty.kind() {
+            TyKind::Array(element, count) => {
+                let len = count.try_to_target_usize(tcx).ok_or("expected a fixed array length")?;
+                (Shape::Array(len), *element)
+            }
+            TyKind::Slice(element) if access != Access::Value => (Shape::Slice, *element),
+            _ => (Shape::Cell, ty),
+        };
+        Ok(Self { access, shape, element: Scalar::rust(tcx, item)? })
     }
 }
 
@@ -102,10 +116,16 @@ fn place(p: Place<'_>) -> Check<Ident> {
     }
 }
 
+enum Address {
+    Register(Ident),
+    Buffer(usize, Scalar, Expr),
+}
+
 struct Encoder<'tcx> {
     tcx: TyCtxt<'tcx>,
     body: &'tcx Body<'tcx>,
     bounds: Vec<Stmt>,
+    memory: Memory,
 }
 
 impl<'tcx> Encoder<'tcx> {
@@ -113,41 +133,76 @@ impl<'tcx> Encoder<'tcx> {
         Scalar::rust(self.tcx, op.ty(&self.body.local_decls, self.tcx))
     }
 
-    fn array_read(&mut self, p: Place<'tcx>, len: u64) -> Check<Expr> {
-        let arg = p.local.index();
-        if !(1..=self.body.arg_count).contains(&arg) {
-            return Err("only direct array inputs are supported".into());
+    fn argument(&self, p: Place<'tcx>) -> Check<Option<(usize, Input)>> {
+        if (1..=self.body.arg_count).contains(&p.local.index()) {
+            let ty = self.body.local_decls[p.local].ty;
+            Ok(Some((p.local.index() - 1, Input::rust(self.tcx, ty)?)))
+        } else {
+            Ok(None)
         }
-        let width = self.tcx.data_layout.pointer_size().bits() as u32;
-        let index = match p.projection.as_slice() {
-            [PlaceElem::Index(index)] => {
-                let i = ident_var(&local(*index));
-                self.bounds.push(assertion(
-                    "out-of-bounds MIR array access",
-                    binary(Bin::BitULt, &i, &mk_bit_vec(len as u128, width)),
-                ));
-                i
+    }
+
+    // No pointer arithmetic, local reference aliases or indirect stores.
+    // A shared borrow may alias another shared borrow: independent arbitrary
+    // contents overapproximate that case. Mutable inputs must be disjoint.
+    fn address(&mut self, p: Place<'tcx>, writing: bool) -> Check<Address> {
+        let Some((arg, input)) = self.argument(p)? else {
+            if self.body.local_decls[p.local].ty.is_raw_ptr() {
+                return Err("cannot access a metadata pointer as data".into());
             }
-            [PlaceElem::ConstantIndex { offset, from_end, .. }] => {
-                let i = if *from_end { len.checked_sub(*offset) } else { Some(*offset) };
-                let i = i.filter(|i| *i < len).ok_or("invalid constant MIR index")?;
-                mk_bit_vec(i as u128, width)
-            }
-            _ => return Err("unsupported MIR array operation".into()),
+            return Ok(Address::Register(place(p)?));
         };
-        Ok(air::ast_util::ident_apply(&input(arg - 1), &vec![index]))
+        if writing && input.access == Access::Shared {
+            return Err("write through a shared borrow".into());
+        }
+        let fields = match (input.access, p.projection.as_slice()) {
+            (Access::Value, fields) => fields,
+            (_, [PlaceElem::Deref, fields @ ..]) => fields,
+            _ => return Err("unsupported use of an input reference".into()),
+        };
+        let width = self.tcx.data_layout.pointer_size().bits() as u32;
+        let len = match input.shape {
+            Shape::Cell if fields.is_empty() => return Ok(Address::Register(local(p.local))),
+            Shape::Cell => return Err("unsupported scalar projection".into()),
+            Shape::Array(n) => mk_bit_vec(n, width),
+            Shape::Slice => ident_var(&length(arg)),
+        };
+        if writing && input.access != Access::Unique {
+            return Err("expected a mutable buffer input".into());
+        }
+        let index = match fields {
+            [PlaceElem::Index(index)] => ident_var(&local(*index)),
+            [PlaceElem::ConstantIndex { offset, from_end, .. }] => {
+                let offset = mk_bit_vec(*offset, width);
+                if *from_end { binary(Bin::BitSub, &len, &offset) } else { offset }
+            }
+            _ => return Err("unsupported MIR buffer projection".into()),
+        };
+        self.bounds
+            .push(assertion("out-of-bounds MIR buffer access", binary(Bin::BitULt, &index, &len)));
+        Ok(Address::Buffer(arg, input.element, index))
+    }
+
+    fn slice_len(&self, p: Place<'tcx>) -> Check<Expr> {
+        let Some((i, Input { shape: Shape::Slice, .. })) = self.argument(p)? else {
+            return Err("expected a direct slice argument".into());
+        };
+        Ok(ident_var(&length(i)))
+    }
+
+    fn store(&mut self, dest: Place<'tcx>, value: Expr) -> Check<Stmt> {
+        Ok(match self.address(dest, true)? {
+            Address::Register(name) => assign(name, value),
+            Address::Buffer(n, element, i) => self.memory.write(n, element, i, value),
+        })
     }
 
     fn operand(&mut self, op: &Operand<'tcx>) -> Check<Expr> {
         match op {
-            Operand::Copy(p) | Operand::Move(p) => {
-                let ty = self.body.local_decls[p.local].ty;
-                if let TyKind::Array(_, count) = ty.kind() {
-                    let len = count.try_to_target_usize(self.tcx).ok_or("unknown array length")?;
-                    return self.array_read(*p, len);
-                }
-                Ok(ident_var(&place(*p)?))
-            }
+            Operand::Copy(p) | Operand::Move(p) => match self.address(*p, false)? {
+                Address::Register(id) => Ok(ident_var(&id)),
+                Address::Buffer(n, _, index) => Ok(self.memory.read(n, &index)),
+            },
             Operand::Constant(c) => {
                 let bits = c
                     .const_
@@ -260,6 +315,24 @@ impl<'tcx> Encoder<'tcx> {
                 }
                 return Ok(block(parts));
             }
+            // rustc materializes temporary fake pointers for bounds checks
+            // on &mut [T]. They carry only the length and can only feed
+            // PtrMetadata. In particular we never equate pointers by length.
+            Rvalue::RawPtr(RawPtrKind::FakeForPtrMetadata, p)
+                if matches!(p.projection.as_slice(), [PlaceElem::Deref]) =>
+            {
+                let dst = dest.as_local().ok_or("indirect metadata destination")?;
+                return Ok(assign(local(dst), self.slice_len(*p)?));
+            }
+            Rvalue::UnaryOp(UnOp::PtrMetadata, op) => {
+                let p = op.place().ok_or("unsupported pointer metadata")?;
+                let id = p.as_local().ok_or("unsupported metadata projection")?;
+                if self.body.local_decls[id].ty.is_raw_ptr() {
+                    ident_var(&local(id))
+                } else {
+                    self.slice_len(p)?
+                }
+            }
             Rvalue::Use(op, _) => self.operand(op)?,
             Rvalue::Cast(CastKind::IntToInt, op, ty) => {
                 self.typ(op)?.cast(&self.operand(op)?, Scalar::rust(self.tcx, *ty)?.width()?)
@@ -279,7 +352,10 @@ impl<'tcx> Encoder<'tcx> {
                     BinOp::AddWithOverflow => Bin::BitAdd,
                     BinOp::SubWithOverflow => Bin::BitSub,
                     BinOp::MulWithOverflow => Bin::BitMul,
-                    _ => return Ok(assign(place(dest)?, self.binary(*op, x, y)?)),
+                    _ => {
+                        let value = self.binary(*op, x, y)?;
+                        return self.store(dest, value);
+                    }
                 };
                 let dst = dest.as_local().ok_or("expected an overflow pair")?;
                 if [x, y].iter().any(|p| p.place().is_some_and(|p| p.local == dst)) {
@@ -300,7 +376,7 @@ impl<'tcx> Encoder<'tcx> {
             }
             _ => return Err("unsupported MIR rvalue".into()),
         };
-        Ok(assign(place(dest)?, expr))
+        self.store(dest, expr)
     }
 
     fn terminator(
@@ -338,6 +414,7 @@ impl<'tcx> Encoder<'tcx> {
                     edge(*target, mk_true()),
                 ]))
             }
+            TerminatorKind::Return if self.body.return_ty().is_unit() => Ok(block(vec![])),
             TerminatorKind::Return => Ok(assertion(
                 "SST and executable MIR return different values",
                 match self.body.return_ty().kind() {
@@ -352,7 +429,7 @@ impl<'tcx> Encoder<'tcx> {
                 },
             )),
             TerminatorKind::Unreachable => Ok(assertion("reached unreachable MIR", mk_false())),
-            _ => Err("unsupported MIR control flow (expected loop-free scalar code)".into()),
+            _ => Err("unsupported MIR control flow in translation check".into()),
         }
     }
 }
@@ -363,10 +440,11 @@ pub(super) fn encode<'tcx>(
     model: &Model,
     decls: &mut Vec<Decl>,
 ) -> Check<Stmt> {
-    let mut encoder = Encoder { tcx, body, bounds: Vec::new() };
+    let mut encoder = Encoder { tcx, body, bounds: Vec::new(), memory: Memory::new("mir") };
+    let word_bits = tcx.data_layout.pointer_size().bits() as u32;
     let mut program = vec![];
     let output = match body.return_ty().kind() {
-        TyKind::Tuple(fields) if fields.len() >= 2 => {
+        TyKind::Tuple(fields) if fields.len() != 1 => {
             fields.iter().map(|ty| Scalar::rust(tcx, ty)).collect::<Check<Vec<_>>>()?
         }
         _ => vec![Scalar::rust(tcx, body.return_ty())?],
@@ -375,12 +453,17 @@ pub(super) fn encode<'tcx>(
         return Err("function signature changed after erasure".into());
     }
     for (id, decl) in body.local_decls.iter_enumerated() {
+        if (1..=body.arg_count).contains(&id.index()) {
+            continue;
+        }
         match decl.ty.kind() {
-            TyKind::Array(..) if (1..=body.arg_count).contains(&id.index()) => {}
-            TyKind::Tuple(fields) if fields.len() >= 2 => {
+            TyKind::Tuple(fields) if fields.len() != 1 => {
                 for (i, ty) in fields.iter().enumerate() {
                     decls.push(var(field(id, i), Scalar::rust(tcx, ty)?));
                 }
+            }
+            TyKind::RawPtr(inner, _) if matches!(inner.kind(), TyKind::Slice(_)) => {
+                decls.push(var(local(id), Scalar::Unsigned(word_bits)));
             }
             _ => decls.push(var(local(id), Scalar::rust(tcx, decl.ty)?)),
         }
@@ -389,7 +472,8 @@ pub(super) fn encode<'tcx>(
         if Input::rust(tcx, body.local_decls[arg].ty)? != model.inputs[n] {
             return Err(format!("type of argument {} changed after erasure", n + 1));
         }
-        if matches!(model.inputs[n], Input::Scalar(_)) {
+        if model.inputs[n].shape == Shape::Cell {
+            decls.push(var(local(arg), model.inputs[n].element));
             program.push(assign(local(arg), ident_var(&input(n))));
         }
     }
@@ -406,9 +490,6 @@ pub(super) fn encode<'tcx>(
         for stmt in &data.statements {
             match &stmt.kind {
                 StatementKind::Assign(pair) => {
-                    if matches!(body.local_decls[pair.0.local].ty.kind(), TyKind::Array(..)) {
-                        return Err("array mutation in executable MIR".into());
-                    }
                     let assign = encoder.assignment(pair.0, &pair.1)?;
                     items.append(&mut encoder.bounds);
                     items.push(assign);
@@ -428,5 +509,18 @@ pub(super) fn encode<'tcx>(
     if !work.is_empty() {
         return Err("MIR cycle or unvisited edge".into());
     }
-    Ok(block(program))
+    for &(i, ref expected) in &model.effects {
+        let actual = match model.inputs[i].shape {
+            Shape::Cell => ident_var(&local(Local::from_usize(i + 1))),
+            Shape::Array(_) | Shape::Slice => encoder.memory.read(i, &ident_var(&probe(i))),
+        };
+        program.push(assertion(
+            &format!("different final contents of argument {}", i + 1),
+            mk_eq(expected, &actual),
+        ));
+    }
+    let mut init = Vec::new();
+    encoder.memory.setup(word_bits, decls, &mut init);
+    init.extend(program);
+    Ok(block(init))
 }

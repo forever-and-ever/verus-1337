@@ -32,10 +32,14 @@ reject 'no reachable destruction' "$file" --check-custody nested@+Unknown
 file="$here/translation.rs"
 "$verus" --no-cheating --compile "$file" -o "$scratch/translation" \
     --check-plain --check-translation select --check-translation distance --check-translation scaled \
-    --check-translation remainder --check-translation selected --check-translation divrem
+    --check-translation remainder --check-translation selected --check-translation divrem \
+    --check-translation transfer --check-translation raise --check-translation last
 "$scratch/translation"
 reject 'return different values' "$file" --check-translation drift
 reject 'return different values' "$file" --check-translation wrong_second
+reject 'different final contents of argument 1' "$file" --check-translation lost_write
+"$verus" --no-cheating --cfg negative "$file" --check-translation reorder
+reject 'different final contents of argument 1' "$file" --check-translation reorder --cfg wrong_order
 reject 'MIR can panic' "$file" --check-translation panic_only
 # This fault is intentionally invisible to the ordinary stub-preserving pass.
 "$verus" --no-cheating --cfg negative "$file" --check-translation plain_drift

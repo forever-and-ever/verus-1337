@@ -2883,8 +2883,12 @@ impl Verifier {
             }
         }
         if !requested.is_empty() {
-            self.translations =
-                crate::mir_checks::Subjects::new(tcx, requested, &self.func_def_paths);
+            self.translations = crate::mir_checks::Subjects::new(
+                tcx,
+                requested,
+                &self.func_def_paths,
+                tcx.lang_items().slice_len_fn().map(|id| ctxt.def_id_to_vir_path(id)),
+            );
         }
         self.warning_ctx = Some(query.get_updated_warning_ctx().map_err(map_query_err)?);
 

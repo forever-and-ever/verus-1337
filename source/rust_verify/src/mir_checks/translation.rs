@@ -6,6 +6,7 @@
 //! library axioms, proven postconditions, proof assumptions or path samples.
 
 mod executable;
+mod memory;
 mod proof;
 
 use crate::config::ArgsX;
@@ -22,7 +23,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
-use vir::ast::Fun;
+use vir::ast::{Fun, Path, VarIdent, VarIdentDisambiguate};
 use vir::context::Ctx;
 use vir::sst::KrateSst;
 
@@ -34,12 +35,18 @@ pub(crate) struct Subjects(Arc<[Subject]>);
 struct Subject {
     path: String,
     fun: Fun,
+    slice_len: Option<Path>,
     word_bits: u32,
     model: Mutex<Option<Check<Model>>>,
 }
 
 impl Subjects {
-    pub(crate) fn new(tcx: TyCtxt<'_>, paths: &[String], local: &HashMap<Fun, String>) -> Self {
+    pub(crate) fn new(
+        tcx: TyCtxt<'_>,
+        paths: &[String],
+        local: &HashMap<Fun, String>,
+        slice_len: Option<Path>,
+    ) -> Self {
         let word_bits = tcx.data_layout.pointer_size().bits() as u32;
         Self(
             local
@@ -48,6 +55,7 @@ impl Subjects {
                 .map(|(fun, path)| Subject {
                     path: path.clone(),
                     fun: fun.clone(),
+                    slice_len: slice_len.clone(),
                     word_bits,
                     model: Mutex::new(None),
                 })
@@ -59,11 +67,9 @@ impl Subjects {
     pub(crate) fn capture(&self, ctx: &Ctx, krate: &KrateSst, bucket: &HashSet<Fun>) {
         for subject in self.0.iter().filter(|s| bucket.contains(&s.fun)) {
             if let Some(f) = krate.functions.iter().find(|f| f.x.name == subject.fun) {
-                subject
-                    .model
-                    .lock()
-                    .expect("SST capture failed")
-                    .get_or_insert_with(|| proof::encode(ctx, subject.word_bits, f));
+                subject.model.lock().expect("SST capture failed").get_or_insert_with(|| {
+                    proof::encode(ctx, subject.word_bits, f, subject.slice_len.as_ref())
+                });
             }
         }
     }
@@ -97,16 +103,16 @@ impl Subjects {
             }
             Verifier::check_solver_version(&mut ctx, args);
             Verifier::set_rlimit(&mut ctx, args.rlimit);
-            let witness = Rc::new(RefCell::new(Inputs { arity: model.inputs.len(), bits: None }));
+            let witness =
+                Rc::new(RefCell::new(Inputs { arguments: model.inputs.clone(), bits: Vec::new() }));
             ctx.set_observers(None, Some(witness.clone()));
             let result = ctx.check_valid(&*message, &Reporter {}, &query, Default::default());
             match result {
                 ValidityResult::Valid(_) => Ok(None),
                 ValidityResult::Invalid(Some(_), Some(msg), _) => {
                     let mut why = message.get_note(&msg).to_owned();
-                    if let Some(bits) = &witness.borrow().bits
-                        && !bits.is_empty()
-                    {
+                    let bits = &witness.borrow().bits;
+                    if !bits.is_empty() {
                         why.push_str(&format!("; input bits: {}", bits.join(", ")));
                     }
                     Ok(Some(why))
@@ -181,16 +187,31 @@ fn abstract_words(query: &Query, bits: u32) -> Option<Query> {
 }
 
 struct Inputs {
-    arity: usize,
-    bits: Option<Vec<String>>,
+    arguments: Vec<Input>,
+    bits: Vec<String>,
 }
 
 impl QueryResultObserver for Inputs {
     fn on_check_valid_result(&mut self, result: &mut CheckValidResult) {
         if let CheckValidResult::Invalid { model_defs, .. } = result {
-            self.bits = (0..self.arity)
-                .map(|n| model_defs.get(&input(n)).map(|value| value.body.to_string()))
-                .collect();
+            for (i, arg) in self.arguments.iter().enumerate() {
+                let mut record = |key: Ident, field: &str| {
+                    if let Some(value) = model_defs.get(&key) {
+                        let mut body = value.body.split_whitespace().collect::<Vec<_>>().join(" ");
+                        if body.chars().count() > 240 {
+                            body = body.chars().take(239).chain(['…']).collect();
+                        }
+                        self.bits.push(format!("arg{}{field}={body}", i + 1));
+                    }
+                };
+                record(input(i), "");
+                if arg.shape == Shape::Slice {
+                    record(length(i), ".len");
+                }
+                if arg.access == Access::Unique && arg.shape != Shape::Cell {
+                    record(probe(i), ".probe");
+                }
+            }
         }
     }
 
@@ -218,19 +239,46 @@ impl Scalar {
     }
 }
 
-/// A fixed array is a single shared arbitrary function from the target's
-/// usize to its element bits. On valid indices this ranges over *every*
-/// array of the declared length, without an enumeration or a size cutoff.
+// Match each argument’s target representation and distinguish whether
+// an argument is an owned value, a shared borrow, or a disjoint writable one.
 #[derive(PartialEq, Eq, Copy, Clone, Debug)]
-enum Input {
-    Scalar(Scalar),
-    Array { element: Scalar, len: u64 },
+enum Access {
+    Value,
+    Shared,
+    Unique,
+}
+
+#[derive(PartialEq, Eq, Copy, Clone, Debug)]
+enum Shape {
+    Cell,
+    Array(u64),
+    Slice,
+}
+
+#[derive(PartialEq, Eq, Copy, Clone, Debug)]
+struct Input {
+    access: Access,
+    shape: Shape,
+    element: Scalar,
+}
+
+fn length_var(arg: usize) -> VarIdent {
+    VarIdent(Arc::new(format!("check%len{arg}")), VarIdentDisambiguate::VirParam)
+}
+
+fn length(arg: usize) -> Ident {
+    vir::def::suffix_local_unique_id(&length_var(arg))
+}
+
+fn probe(arg: usize) -> Ident {
+    Arc::new(format!("check%probe{arg}"))
 }
 
 struct Model {
     inputs: Vec<Input>,
-    // A scalar has one component. Flat tuples have at least two.
+    // A scalar has one component; () has none. Singleton tuples aren't supported.
     output: Vec<Scalar>,
+    effects: Vec<(usize, Expr)>,
     decls: Vec<Decl>,
     init: Vec<Stmt>,
     pre: Option<Expr>,

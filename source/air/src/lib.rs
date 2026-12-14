@@ -26,7 +26,7 @@ mod typecheck;
 mod util;
 mod var_to_const;
 mod visitor;
-pub use visitor::rewrite_exprs;
+pub use visitor::{map_expr_visitor, rewrite_exprs};
 
 #[cfg(feature = "singular")]
 pub mod singular_manager;

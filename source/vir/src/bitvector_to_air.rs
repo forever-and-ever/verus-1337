@@ -183,7 +183,7 @@ fn machine_term(exp: &Exp) -> bool {
             x,
             y,
         ) => machine_term(x) && machine_term(y),
-        ExpX::Binary(BinaryOp::Index(crate::ast::ArrayKind::Array), base, key) => {
+        ExpX::Binary(BinaryOp::Index(_), base, key) => {
             matches!(base.x, ExpX::Var(_)) && machine_term(key)
         }
         ExpX::Bind(bind, result) => matches!(&bind.x, BndX::Let(values)
@@ -240,7 +240,7 @@ struct State {
     pub scope_map: ScopeMap<crate::ast::VarIdent, BvTyp>,
     pub id_idx: u64,
     // Empty for ordinary bit_vector assertions. Only translation checks
-    // supply an interpretation of immutable, by-value input arrays.
+    // supply an interpretation of the initial contents of each input buffer.
     input_arrays: HashMap<VarIdent, Ident>,
 }
 
@@ -586,20 +586,18 @@ fn bv_exp_to_expr(ctx: &Ctx, state: &mut State, exp: &Exp) -> Result<BvExpr, Vir
         ExpX::UnaryOpr(UnaryOpr::Box(_) | UnaryOpr::Unbox(_), exp) => {
             bv_exp_to_expr(ctx, state, exp)
         }
-        ExpX::Binary(BinaryOp::Index(crate::ast::ArrayKind::Array), base, key)
-            if !state.input_arrays.is_empty() =>
-        {
+        ExpX::Binary(BinaryOp::Index(_), base, key) if !state.input_arrays.is_empty() => {
             let ExpX::Var(id) = &base.x else {
-                return Err(error(&base.span, "expected an immutable input array"));
+                return Err(error(&base.span, "expected an input buffer"));
             };
             if state.scope_map.get(id).is_some() || !matches!(*key.typ, TypX::Int(IntRange::USize))
             {
-                return Err(error(&key.span, "expected direct usize indexing of an input array"));
+                return Err(error(&key.span, "expected direct usize indexing of a buffer"));
             }
             let input = state
                 .input_arrays
                 .get(id)
-                .ok_or_else(|| error(&base.span, "expected a direct array input"))?
+                .ok_or_else(|| error(&base.span, "expected a direct input buffer"))?
                 .clone();
             let index = bv_exp_to_expr(ctx, state, key)?;
             let (old, ext) = index.bv_typ.expect_bv(&key.span)?;

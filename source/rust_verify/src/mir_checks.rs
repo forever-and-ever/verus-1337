@@ -22,7 +22,7 @@ pub struct Checks {
     #[arg(long)]
     pub(crate) check_plain: bool,
 
-    /// Compare the proof and rustc MIR on scalars and fixed array inputs. Repeatable.
+    /// Compare results and writes on scalars, arrays and direct borrows, including slices. Repeatable.
     #[arg(long, value_name = "PATH")]
     pub(crate) check_translation: Vec<String>,
 }

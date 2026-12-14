@@ -62,6 +62,58 @@ fn divrem(n: usize, d: usize) -> (pair: (usize, usize))
     (q, r)
 }
 
+// Equal indices are legal. The last read must see the most recent write,
+// including a conditional write through another index.
+fn transfer(bytes: &mut [u8], from: usize, to: usize, forward: bool) -> (r: u8)
+    requires
+        from < old(bytes).len(),
+        to < old(bytes).len(),
+    ensures
+        final(bytes)@ == (if forward {
+            old(bytes)@.update(from as int, 0).update(to as int, old(bytes)[from as int])
+        } else {
+            old(bytes)@.update(from as int, 0)
+        }),
+        r == if forward && from == to {
+            old(bytes)[from as int]
+        } else {
+            0
+        },
+{
+    let old_value = bytes[from];
+    bytes[from] = 0;
+    if forward {
+        bytes[to] = old_value;
+    }
+    bytes[from]
+}
+
+fn raise(cell: &mut u16, floor: &u16)
+    ensures
+        *final(cell) == if *old(cell) < *floor {
+            *floor
+        } else {
+            *old(cell)
+        },
+{
+    if *cell < *floor {
+        *cell = *floor;
+    }
+}
+
+fn last(bytes: &[u8]) -> (r: u8)
+    ensures
+        bytes.len() == 0 ==> r == 0,
+        bytes.len() > 0 ==> r == bytes[bytes.len() - 1],
+{
+    let n = bytes.len();
+    if n == 0 {
+        0
+    } else {
+        bytes[n - 1]
+    }
+}
+
 fn selected(mask: u64, index: u8) -> bool
     requires
         index < 64,
@@ -91,6 +143,26 @@ fn main() {
     let table = core::array::from_fn(|n| 255 - n as u8);
     for (i, &x) in table.iter().enumerate() {
         assert_eq!(select(table, i), x);
+    }
+    for n in 0..=table.len() {
+        assert_eq!(last(&table[..n]), table[..n].last().copied().unwrap_or(0));
+        for i in 0..n {
+            for j in 0..n {
+                for forward in [false, true] {
+                    let mut bytes = table;
+                    let mut want = table;
+                    want[i] = 0;
+                    if forward {
+                        want[j] = table[i];
+                    }
+                    assert_eq!(transfer(&mut bytes[..n], i, j, forward), want[i]);
+                    assert_eq!(bytes, want);
+                }
+                let mut cell = i as u16;
+                raise(&mut cell, &(j as u16));
+                assert_eq!(cell, i.max(j) as u16);
+            }
+        }
     }
     for i in 0..64 {
         for j in 0..64 {
@@ -165,8 +237,40 @@ fn vacuous(x: u8) -> u8
     x
 }
 
-fn pointer(x: &u8) -> u8 {
-    *x
+// The returned value is identical; only the buffer disagrees.
+fn lost_write(bytes: &mut [u8], i: usize, value: u8)
+    requires
+        i < old(bytes).len(),
+    ensures
+        final(bytes)@ == old(bytes)@.update(i as int, value),
+{
+    if cfg!(verus_keep_ghost_body) || i != 17 {
+        bytes[i] = value;
+    }
+}
+
+// The two builds intentionally order the stores differently. They agree
+// exactly when the executable preserves the last writer on equal indices.
+fn reorder(bytes: &mut [u8], i: usize, j: usize)
+    requires
+        i < old(bytes).len(),
+        j < old(bytes).len(),
+    ensures
+        final(bytes)@ == old(bytes)@.update(i as int, 1).update(j as int, 2),
+{
+    if cfg!(verus_keep_ghost_body) {
+        bytes[i] = 1;
+        bytes[j] = 2;
+    } else {
+        bytes[j] = 2;
+        if cfg!(wrong_order) || i != j {
+            bytes[i] = 1;
+        }
+    }
+}
+
+fn pointer(x: &u8) -> &u8 {
+    x
 }
 
 } // verus!
