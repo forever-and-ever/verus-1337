@@ -1,21 +1,20 @@
 # verus-1337
 
-What if the proof is right and the compiler saw a different program?
+This research fork of [Verus](https://github.com/verus-lang/verus) adds:
 
-This research fork of [Verus](https://github.com/verus-lang/verus) compares
-each selected function as Verus sees it during proof with rustc’s executable
-mid-level representation (MIR). It can also follow a guard through the generated
-`Future`, including the code that runs if nobody polls it again.
-
-Try [`publish`](examples/checked/custody.rs). Two implementations satisfy
-the same postcondition. Cancel them at the second `await` and one leaves
-the caller’s cell half-updated. `--check-custody publish@1=rollback`
-rejects that implementation.
+- [`--check-translation`](examples/checked/translation.rs): compare returns and writes between the proof model and rustc MIR for supported loop-free functions.
+- [`--check-custody`](examples/checked/custody.rs): check guard drops on return, unwind and cancellation, or require scalar rollback at `await`.
+- `--check-plain`: repeat either check on ordinary Rust macro expansion.
+- [Iterator proofs](examples/checked/iterators.rs) for adapter chains and folds.
+- [Borrowing contracts](examples/checked/borrows.rs) for lazy initialization, disjoint slice updates and borrowed `HashMap` keys.
+- [Byte-level specifications](examples/checked/avx2.rs) for 16 AVX2 intrinsics.
+- [Proofs](examples/checked/automation.rs) for sequence splices and optimal load partitioning.
+- `cargo verus new`: pin `vstd` to the verifier’s Git revision on clean builds.
 
 [Build and check the fork](FORK.md) · [Runnable examples](examples/checked) ·
 [Trust boundary](FORK.md#what-you-still-trust)
 
-The playground, downloads and documentation below describe upstream Verus.
+The upstream Verus README follows.
 
 ---
 
