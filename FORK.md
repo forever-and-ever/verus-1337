@@ -5,6 +5,11 @@ erasure. Both can reject a build. Neither supplies assumptions to Verus.
 The [library extensions](#library-extensions) are separate: they include
 proved algorithms and **trusted** specifications for external code.
 
+The optional [temporal companion](temporal) proves progress from Rust
+contracts and checks counterexamples independently of its schedule search.
+Run `../tools/check-temporal "$VERUS_ROOT/verus"` from `source/` after the
+build below. The gate also requires Git, Bash and jq.
+
 Based on [verus-lang/verus at c2ee7483](https://github.com/verus-lang/verus/commit/c2ee7483d80a0141c54b29955b53c1b4f8774bf6).
 Tested on Linux x86-64 with Rust 1.100.1 and Z3 4.16.0.
 
