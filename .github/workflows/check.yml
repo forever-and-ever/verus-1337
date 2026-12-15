@@ -12,4 +12,5 @@ jobs:
         with:
           persist-credentials: false
       - run: tools/build-stock "$RUNNER_TEMP/verus"
+      - run: rustup toolchain install
       - run: tools/check "$RUNNER_TEMP/verus/verus"
