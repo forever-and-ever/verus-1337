@@ -1,0 +1,15 @@
+name: Companion
+
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: tools/build-stock "$RUNNER_TEMP/verus"
+      - run: tools/check "$RUNNER_TEMP/verus/verus"

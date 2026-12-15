@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# Build an isolated stock distribution. Never install a toolchain as a side effect of checking.
+set -euo pipefail
+[[ $# == 1 && ! -e $1 ]] || { echo "usage: tools/build-stock NEW_DIRECTORY" >&2; exit 2; }
+root=$(cd -- "$(dirname -- "$0")/.." && pwd)
+pin=$(cat "$root/verus-rev")
+[[ $pin =~ ^[0-9a-f]{40}$ ]]
+out=$(realpath -m -- "$1")
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+git init -q "$work/upstream"
+git -C "$work/upstream" fetch --quiet --depth=1 https://github.com/verus-lang/verus.git "$pin"
+git -C "$work/upstream" checkout -q --detach "$pin"
+test "$(git -C "$work/upstream" rev-parse HEAD)" = "$pin"
+
+archive=z3-4.16.0-x64-glibc-2.39
+curl -fsSL --retry 3 "https://github.com/Z3Prover/z3/releases/download/z3-4.16.0/$archive.zip" -o "$work/z3.zip"
+echo "7288c49a5bd6dbafd7b0b0d1f65956b91672da24b08f09242919af159be3418e  $work/z3.zip" | sha256sum -c -
+unzip -p "$work/z3.zip" "$archive/bin/z3" >"$work/z3"
+chmod +x "$work/z3"
+
+cd "$work/upstream/source"
+rustup toolchain install
+rustup component add rust-src
+export VERUS_Z3_PATH="$work/z3"
+cargo build --locked --release -p rust_verify -p verus -p cargo-verus
+target=$(cargo metadata --locked --no-deps --format-version=1 | jq -er .target_directory)
+export VERUS_ROOT="$target/release"
+cp "$root/tools/vstd.lock" vstd/Cargo.lock
+PATH="$VERUS_ROOT:$PATH" cargo verus build --locked --release --manifest-path vstd/Cargo.toml
+mkdir "$out"
+cp "$VERUS_ROOT"/{verus,rust_verify,cargo-verus,libverus_builtin.rlib,libverus_builtin_macros.so,libverus_state_machines_macros.so,libvstd.rlib,vstd.vir} "$work/z3" "$out/"
+unset VERUS_ROOT VERUS_Z3_PATH
+"$out/verus" --version --output-json >"$out/version.json"
+jq -e --arg pin "$pin" '.verus | .commit == $pin and .profile == "release" and (.version | endswith(".dirty") | not)' "$out/version.json"

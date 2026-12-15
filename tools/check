@@ -1,0 +1,119 @@
+#!/usr/bin/env bash
+# Verify the library as source. The Rust search never supplies proof assumptions.
+set -euo pipefail
+verus=${1:-verus}
+root=$(cd -- "$(dirname -- "$0")/.." && pwd)
+src="$root/temporal"
+scratch=$(mktemp -d)
+trap 'rm -rf -- "$scratch"' EXIT
+
+# The proof sources are upstream blobs, not a trusted export or a second vstd.
+blob() {
+    [[ $(git hash-object --no-filters "$src/$1") == "$2" ]] || {
+        echo "verus-tla pin mismatch: $1" >&2
+        exit 1
+    }
+}
+blob action.rs 73d40cd15b615ca9cfc2714cce8235515d3d801f
+blob defs.rs cfc80f5a1e8aa10d62509d46d97eb925cca81577
+blob rules.rs ee928b02a9a8625e7dbc31bcef840258482bcf76
+blob state_machine.rs 392ab20c8218872a738b9e63b3ad51f554e19572
+blob LICENSE.verus-tla 0067ab9bfb6c7116f42cd087e84b6fc6ab342a55
+
+grep -q '[^[:space:]]' "$root/semantics.md" || { echo "missing semantics.md" >&2; exit 1; }
+pin=$(cat "$root/verus-rev")
+"$verus" --version --output-json | jq -e --arg pin "$pin" --arg host "$(rustc -V | cut -d' ' -f2)-$(rustc --print host-tuple)" '
+    .verus | .commit == $pin and .profile == "release" and
+    (.version | endswith(".dirty") | not) and
+    (.toolchain | split(" ")[0] == $host)
+' >/dev/null || { echo "Expected stock Verus $pin with matching Rust" >&2; exit 1; }
+
+flags=(--edition=2024 --triggers-mode silent --no-cheating)
+prove() {
+    local root_file=$1 name=$2 notes=$3
+    shift 3
+    "$verus" "${flags[@]}" "$@" --output-json --compile "$root_file" -o "$scratch/$name" >"$scratch/results"
+    jq -e --arg notes "$notes" '
+        .["verification-results"] as $r | .["func-details"] as $f |
+        $r.success and $r["is-verifying-entire-crate"] and $r.errors == 0 and $r.verified > 0 and
+        all(($notes | split(" "))[];
+            ($f["proof::" + .].obligation_proof_notes | length) > 0)
+    ' "$scratch/results" >/dev/null
+    jq -r --arg name "$name" '"\($name): \(.["verification-results"].verified) verified"' "$scratch/results"
+}
+
+refute() {
+    local error=$1 where=$2
+    shift 2
+    if "$verus" "${flags[@]}" "$@" >"$scratch/log" 2>&1 ||
+        ! grep -Fq "$error" "$scratch/log" || ! grep -Fq "$where" "$scratch/log"; then
+        cat "$scratch/log" >&2
+        echo "expected proof failure at $where" >&2
+        exit 1
+    fi
+}
+
+reject() {
+    local status=0
+    "$@" || status=$?
+    if [[ $status != 1 ]]; then
+        echo "expected certificate rejection, got exit $status: $*" >&2
+        exit 1
+    fi
+}
+
+
+(
+    cd "$src"
+    cargo fmt --all --check
+    cargo clippy --offline --locked --all-targets -- -D warnings
+    cargo test --offline --locked --release
+)
+prove "$root/support/proof.rs" keys roundtrip --crate-type=lib
+library='temporal::progress::descend temporal::lasso::certify temporal::check::validate'
+cursor='transfer::Cursor::advance transfer::Cursor::drive transfer::Cursor::observe'
+prove "$src/demo/proof.rs" original "$library $cursor progress exhibit"
+refute 'assertion failed' 'assert(next(width)(s, t))' --cfg witness "$src/demo/proof.rs"
+
+# Make both the method and its postcondition credit zero. The local proof
+# passes, but the progress proof must fail and the opposite witness must hold.
+bad="$scratch/stalled"
+mkdir -p "$bad/demo"
+cp "$src/"*.rs "$bad/"
+cp "$src/demo/"*.rs "$bad/demo/"
+sed -i 's/saturating_sub(width)/saturating_sub(width.saturating_sub(width))/g' "$bad/demo/transfer.rs"
+prove "$bad/demo/proof.rs" mutant "$library $cursor stalled" --cfg witness
+refute 'assertion failed' 'assert(rank(t) < rank(s))' "$bad/demo/proof.rs"
+
+# The explorer supplies only the loop index and typed trace. The caller
+# chooses the model, fairness and the independent verifier of the trace.
+rustc --edition=2024 -Dwarnings -O "$src/demo/search.rs" -o "$scratch/search"
+"$scratch/search" >"$scratch/wait"
+read -r -a wait_trace <"$scratch/wait"
+"$scratch/original" 1 1 none "${wait_trace[@]}"
+reject "$scratch/original" 1 1 weak "${wait_trace[@]}"
+rustc --edition=2024 -Dwarnings -O "$bad/demo/search.rs" -o "$scratch/fault"
+"$scratch/fault" stalled >"$scratch/reply"
+read -r -a replies <"$scratch/reply"
+"$scratch/mutant" 1 1 weak "${replies[@]}"
+reject "$scratch/original" 1 1 weak "${replies[@]}"
+reject "$scratch/original" 1 1 weak 2 1:false 0:true 0:false 0:false
+reject "$scratch/mutant" 1 1 weak 0 1:false 1:true
+reject "$scratch/mutant" 1 1 weak 0 1:false
+echo "Independent replay and certificate controls passed"
+
+
+prove "$src/poll/proof.rs" poll \
+    'frame::Frame::drop frame::Cut::apply frame::retire outcomes repoll response starvation delayed' \
+    --crate-type=lib
+rustc --edition=2024 -Dwarnings -O "$src/poll/drive.rs" -o "$scratch/drive"
+"$scratch/drive"
+
+# The temporal proof assumes delivery. Check release before granting the next writer.
+mkdir "$bad/poll"
+cp "$src/poll/proof.rs" "$bad/poll/"
+sed -e '/^    let grant = !closed;/d' -e '/^    if !committed {/i\    let grant = !closed;' \
+    "$src/poll/frame.rs" >"$bad/poll/frame.rs"
+refute 'postcondition not satisfied' 'out.1 == (!sealed && committed)' \
+    --crate-type=lib "$bad/poll/proof.rs"
+echo "Release and scheduling controls passed"

@@ -5,15 +5,13 @@ any finite transfer. It uses the return contracts of the [Rust cursor](demo/tran
 The [explorer](demo/search.rs) drives those same methods with ordinary Rust.
 
 Run from the repository root with Rust 1.100.1, Git, Bash, jq and the
-[matching verifier, vstd and Z3](../FORK.md#build-and-run):
+[stock verifier, vstd and Z3](../README.md#verify):
 
 ```sh
-tools/check-temporal /path/to/verus
+tools/check
 ```
 
-The gate accepts a clean verifier built from the checkout or from
-[`de8ca4c3`](https://github.com/forever-and-ever/verus-1337/tree/de8ca4c3668950dff442bdaf203f70030135b74a).
-It verifies the whole example and library under `--no-cheating`, compiles the
+The gate verifies the whole example and library under `--no-cheating`, compiles the
 certificate checker, and runs the search separately. It then changes both
 the method and its contract to consume zero entries. Local verification
 still passes. The rank proof fails, the search finds a repeated reply,
@@ -114,17 +112,12 @@ scheduler fairness, delivery by the environment or a deadline.
 
 ## Poll and cancellation
 
-With a verifier built from this checkout, add `--poll` to
-`tools/check-temporal /path/to/verus`. The base companion works with
-`de8ca4c3`; the additional [forwarding check](../FORK.md#who-owns-a-guard-when-a-future-stops)
-requires `--check-custody frame::write@1=forward:committed`.
-
 The [writer](poll/frame.rs) owns an exclusive guard after writing a frame
 prefix. Cancellation or unwind must seal the stream before granting another
 writer access. The destructor publishes two bits: whether the stream is
-sealed and whether the next writer may enter. The gate checks the child
-poll and commit in both erasures, compares the release and scheduling
-functions against rustc MIR, and proves the destructor's postcondition.
+sealed and whether the next writer may enter. The gate proves the destructor's
+postcondition. It exercises the child poll and commit through the Rust
+driver, without proving that every compiled poll obeys this model.
 
 The [temporal proof](poll/proof.rs) separates two weak fairness assumptions:
 the peer eventually supplies missing I/O and the executor eventually polls
