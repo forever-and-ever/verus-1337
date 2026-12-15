@@ -7,8 +7,8 @@ proved algorithms and **trusted** specifications for external code.
 
 The optional [temporal companion](temporal) proves progress from Rust
 contracts and checks counterexamples independently of its schedule search.
-Run `../tools/check-temporal "$VERUS_ROOT/verus"` from `source/` after the
-build below. The gate also requires Git, Bash and jq.
+Run `../tools/check-temporal "$VERUS_ROOT/verus" --poll` from `source/`
+after the build below. The gate also requires Git, Bash and jq.
 
 Based on [verus-lang/verus at c2ee7483](https://github.com/verus-lang/verus/commit/c2ee7483d80a0141c54b29955b53c1b4f8774bf6).
 Tested on Linux x86-64 with Rust 1.100.1 and Z3 4.16.0.
@@ -140,6 +140,7 @@ Repeated abstract states need not be explored again. An analysis exceeding
 | `PATH@1=held` | The guard is still owned at every suspension. For `+TYPE=held` at least one selected guard is live. |
 | `PATH@1=released` | No selected guard is live at any suspension. |
 | `PATH@1=rollback` | For an async `&mut` integer, Boolean or character, the pointee has its entry value at every suspension, cancellation exit and unwind. Only `Ready` may commit. |
+| `PATH@1=forward:FIELD` | The async wrapper forwards a child poll and sets the guard's Boolean field to true only on completion. |
 
 With or without a suffix, guard checks require destruction on return,
 cancellation and unwind. They count entry to destruction, not successful
@@ -147,6 +148,22 @@ completion of its effects. Rollback tracks copies of the original scalar, not ar
 inverses. The checker rejects unsupported transfers and escapes, including
 sending a guard to `forget`. It does not prove progress, repoll after `Ready`,
 cover process abort or require callers to drop rather than leak a future.
+
+**Forwarding.** Pass a guard with the named field initially false. Each
+returning poll must reach the same direct `Future::poll` site exactly once.
+Child `Pending` must yield outer `Pending` with the guard held. Child `Ready`
+must precede the single true write and normal guard destruction before
+outer `Ready`. Cancellation and unwinding cleanup must enter guard
+destruction without that write. The checker rejects other guard accesses,
+unmapped calls and reachable internal control-flow cycles, even bounded loops.
+Repoll and cancellation after `Pending` are external choices, not such cycles.
+
+The check relates poll **variants**, not payloads or the identity of the
+child at the call site. It does not inspect the bodies of `IntoFuture`,
+pin construction, child polls or destructors. Those calls can diverge.
+The [partial-write example](temporal/README.md#poll-and-cancellation)
+separately verifies the destructor and distinguishes a lost wake from
+an absent I/O event.
 
 [Analysis](source/rust_verify/src/mir_checks/custody.rs) ·
 [Generated MIR fault injection](source/rust_verify/src/mir_checks/custody/tests.rs) ·

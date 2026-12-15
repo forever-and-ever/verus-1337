@@ -99,7 +99,8 @@ as the last state. `entry` is the prefix length; `trigger_at` names an
 unanswered request at or before it. The theorem checks all edges, equality
 of the endpoint and entry, and every weak-fairness clause. It constructs an
 infinite execution violating `request ~> goal`. The relation must check the
-labels; equality of search keys is insufficient.
+labels; equality of search keys is insufficient. The goal stays false on
+every suffix from `trigger_at`, not just on some later unanswered request.
 
 For untrusted typed traces implement [`check::Monitor`](check.rs) and call
 `check::validate`. Its acceptance proves the same violation. The monitor
@@ -110,6 +111,34 @@ An execution allowed by a return contract need not be reproducible by Rust.
 A finite Rust replay need not repeat forever. A projection needs a separate
 lifting proof for that conclusion. Neither result proves call termination,
 scheduler fairness, delivery by the environment or a deadline.
+
+## Poll and cancellation
+
+With a verifier built from this checkout, add `--poll` to
+`tools/check-temporal /path/to/verus`. The base companion works with
+`de8ca4c3`; the additional [forwarding check](../FORK.md#who-owns-a-guard-when-a-future-stops)
+requires `--check-custody frame::write@1=forward:committed`.
+
+The [writer](poll/frame.rs) owns an exclusive guard after writing a frame
+prefix. Cancellation or unwind must seal the stream before granting another
+writer access. The destructor publishes two bits: whether the stream is
+sealed and whether the next writer may enter. The gate checks the child
+poll and commit in both erasures, compares the release and scheduling
+functions against rustc MIR, and proves the destructor's postcondition.
+
+The [temporal proof](poll/proof.rs) separates two weak fairness assumptions:
+the peer eventually supplies missing I/O and the executor eventually polls
+a continuously runnable task. With notification, every waiting write
+finishes, unwinds or is cancelled. Only a successful write lets the next
+writer use the stream. There is no latency bound.
+
+The [Rust driver](poll/drive.rs) polls, cancels and unwinds the generated
+future with a real waker. It compares each observed event with the checked
+transition. Without peer fairness, the task can sleep forever. Even under
+both fairness assumptions, a dropped wake can leave a ready task
+permanently unrunnable. Both schedules have independent lasso proofs.
+The driver checks a finite projection, not a refinement proof for arbitrary
+executors, streams or callees.
 
 ## Source
 

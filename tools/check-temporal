@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
 # Build two independent executables: a Rust explorer and a verified checker.
 set -euo pipefail
-verus=${1:?usage: tools/check-temporal path/to/verus}
+if (( $# < 1 || $# > 2 )) || [[ $# == 2 && $2 != --poll ]]; then
+    echo "usage: tools/check-temporal path/to/verus [--poll]" >&2
+    exit 2
+fi
+verus=$1
 root=$(cd -- "$(dirname -- "$0")/.." && pwd)
 src="$root/temporal"
 scratch=$(mktemp -d)
@@ -28,25 +32,24 @@ if [[ $actual != "$pin" && $actual != "$(git -C "$root" rev-parse HEAD)" ]]; the
 fi
 flags=(--edition=2024 --triggers-mode silent --no-cheating)
 prove() {
-    local root_file=$1 name=$2 notes=$3
-    shift 3
+    local root_file=$1 name=$2 mir=$3 notes=$4
+    shift 4
     "$verus" "${flags[@]}" "$@" --output-json --compile "$root_file" -o "$scratch/$name" >"$scratch/results"
-    jq -e --arg notes "$notes" '
+    jq -e --arg notes "$notes" --argjson mir "$mir" '
         .["verification-results"] as $r | .["func-details"] as $f |
         $r.success and $r["is-verifying-entire-crate"] and $r.errors == 0 and
-        all((("temporal::progress::descend temporal::lasso::certify temporal::check::validate " +
-              "transfer::Cursor::advance transfer::Cursor::drive transfer::Cursor::observe " + $notes)
-              | split(" "))[];
+        ($r["mir-checks"] // 0) == $mir and
+        all(($notes | split(" "))[];
             ($f["proof::" + .].obligation_proof_notes | length) > 0)
     ' "$scratch/results" >/dev/null
     jq -r --arg name "$name" '"\($name): \(.["verification-results"].verified) verified"' "$scratch/results"
 }
 
 refute() {
-    local where=$1
-    shift
+    local error=$1 where=$2
+    shift 2
     if "$verus" "${flags[@]}" "$@" >"$scratch/log" 2>&1 ||
-        ! grep -Fq 'assertion failed' "$scratch/log" || ! grep -Fq "$where" "$scratch/log"; then
+        ! grep -Fq "$error" "$scratch/log" || ! grep -Fq "$where" "$scratch/log"; then
         cat "$scratch/log" >&2
         echo "expected proof failure at $where" >&2
         exit 1
@@ -63,8 +66,10 @@ reject() {
 }
 
 (cd "$src" && cargo test --offline --locked --release)
-prove "$src/demo/proof.rs" original 'progress exhibit'
-refute 'assert(next(width)(s, t))' --cfg witness "$src/demo/proof.rs"
+library='temporal::progress::descend temporal::lasso::certify temporal::check::validate'
+cursor='transfer::Cursor::advance transfer::Cursor::drive transfer::Cursor::observe'
+prove "$src/demo/proof.rs" original 0 "$library $cursor progress exhibit"
+refute 'assertion failed' 'assert(next(width)(s, t))' --cfg witness "$src/demo/proof.rs"
 
 # Make both the method and its postcondition credit zero. The local proof
 # passes, but the progress proof must fail and the opposite witness must hold.
@@ -73,8 +78,8 @@ mkdir -p "$bad/demo"
 cp "$src/"*.rs "$bad/"
 cp "$src/demo/"*.rs "$bad/demo/"
 sed -i 's/saturating_sub(width)/saturating_sub(width.saturating_sub(width))/g' "$bad/demo/transfer.rs"
-prove "$bad/demo/proof.rs" mutant stalled --cfg witness
-refute 'assert(rank(t) < rank(s))' "$bad/demo/proof.rs"
+prove "$bad/demo/proof.rs" mutant 0 "$library $cursor stalled" --cfg witness
+refute 'assertion failed' 'assert(rank(t) < rank(s))' "$bad/demo/proof.rs"
 
 # The explorer supplies only the loop index and typed trace. The caller
 # chooses the model, fairness and the independent verifier of the trace.
@@ -92,3 +97,29 @@ reject "$scratch/original" 1 1 weak 2 1:false 0:true 0:false 0:false
 reject "$scratch/mutant" 1 1 weak 0 1:false 1:true
 reject "$scratch/mutant" 1 1 weak 0 1:false
 echo "Independent replay and certificate controls passed"
+
+if [[ $# == 2 ]]; then
+    poll=(--crate-type=lib --check-plain --check-custody 'frame::write@1=forward:committed'
+        --check-translation frame::retire --check-translation frame::schedule)
+    prove "$src/poll/proof.rs" poll 6 \
+        'frame::Frame::drop frame::Cut::apply frame::retire outcomes repoll response starvation delayed' \
+        "${poll[@]}"
+    rustc --edition=2024 -Dwarnings -O "$src/poll/drive.rs" -o "$scratch/drive"
+    "$scratch/drive"
+
+    # These checks target different boundaries: premature commit, a poll
+    # that never hands control back, and unlock observed before sealing.
+    mkdir "$bad/poll"
+    cp "$src/poll/proof.rs" "$bad/poll/"
+    sed '/^    io.await;/i\    frame.committed = true;' \
+        "$src/poll/frame.rs" >"$bad/poll/frame.rs"
+    refute 'plain Rust custody' 'expected one true commit after child Ready' \
+        "${poll[@]}" "$bad/poll/proof.rs"
+    sed '/^    io.await;/i\    #[cfg(not(verus_keep_ghost))] loop {}' \
+        "$src/poll/frame.rs" >"$bad/poll/frame.rs"
+    refute 'plain Rust custody' 'possible internal stutter' "${poll[@]}" "$bad/poll/proof.rs"
+    sed -e '/^    let grant = !closed;/d' -e '/^    if !committed {/i\    let grant = !closed;' \
+        "$src/poll/frame.rs" >"$bad/poll/frame.rs"
+    refute 'postcondition not satisfied' 'out.1 == (!sealed && committed)' "${poll[@]}" "$bad/poll/proof.rs"
+    echo "Forwarding and cleanup controls passed"
+fi

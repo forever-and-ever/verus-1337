@@ -3,7 +3,7 @@
 This research fork of [Verus](https://github.com/verus-lang/verus) adds:
 
 - [`--check-translation`](examples/checked/translation.rs): compare returns and writes between the proof model and rustc MIR for supported loop-free functions.
-- [`--check-custody`](examples/checked/custody.rs): check guard drops on return, unwind and cancellation, or require scalar rollback at `await`.
+- [`--check-custody`](examples/checked/custody.rs): check guard drops, scalar rollback and [poll forwarding](temporal/poll) across suspension and cancellation.
 - `--check-plain`: repeat either check on ordinary Rust macro expansion.
 - [Temporal verification](temporal): prove progress from Rust contracts, explore event schedules and check fair counterexamples.
 - [Iterator proofs](examples/checked/iterators.rs) for adapter chains and folds.

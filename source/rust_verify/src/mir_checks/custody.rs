@@ -7,8 +7,11 @@
 //! returning Pending has two successors: poll again, or enter the *generated* drop shim.
 //! The same choice exists before the very first poll.
 
+mod forward;
 #[cfg(test)]
 mod tests;
+
+use forward::{Forward, Stage};
 
 use rustc_middle::mir::visit::{
     MutatingUseContext as Write, NonMutatingUseContext as Read, PlaceContext, Visitor,
@@ -23,12 +26,13 @@ use rustc_span::sym;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::str::FromStr;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 enum Suspension {
     Either,
     Held,
     Released,
     Rollback,
+    Forward(String),
 }
 
 #[derive(Clone, Debug)]
@@ -64,7 +68,13 @@ impl FromStr for Request {
             Some((n, "held")) => (n, Suspension::Held),
             Some((n, "released")) => (n, Suspension::Released),
             Some((n, "rollback")) => (n, Suspension::Rollback),
-            Some(_) => return Err("expected held, released or rollback"),
+            Some((n, mode)) => {
+                let field = mode
+                    .strip_prefix("forward:")
+                    .filter(|name| !name.is_empty())
+                    .ok_or("expected held, released, rollback or forward:FIELD")?;
+                (n, Suspension::Forward(field.to_owned()))
+            }
         };
         if path.is_empty() {
             return Err(USAGE);
@@ -72,6 +82,9 @@ impl FromStr for Request {
         let source = match index.strip_prefix('+') {
             Some(_) if matches!(suspension, Suspension::Rollback) => {
                 return Err("rollback requires an argument number");
+            }
+            Some(_) if matches!(suspension, Suspension::Forward(_)) => {
+                return Err("forward requires an argument number");
             }
             Some("") => return Err(USAGE),
             Some(name) => Source::Acquired(name.into()),
@@ -142,6 +155,7 @@ struct Code<'tcx> {
     slots: Slots<'tcx>,
     exposed: HashSet<Slot>,
     acquisitions: HashMap<Location, Slot>,
+    marker: Option<usize>,
 }
 
 impl<'tcx> Code<'tcx> {
@@ -157,7 +171,7 @@ impl<'tcx> Code<'tcx> {
             }
         })
         .visit_body(body);
-        Self { body, slots, exposed, acquisitions: HashMap::new() }
+        Self { body, slots, exposed, acquisitions: HashMap::new(), marker: None }
     }
 
     // Match the declared type, including its module path. Count only direct
@@ -232,6 +246,9 @@ impl<'tcx> Code<'tcx> {
             if matches!(context, PlaceContext::NonUse(_)) {
                 return;
             }
+            if self.touches_guard(state, place) {
+                result = Err(format!("untracked access to forwarding guard {place:?}"));
+            }
             // No access path may escape to a callee, aggregate or raw pointer.
             // A write to the scalar is handled by Assign below, never by a call.
             if self.pointer(state, place)
@@ -291,10 +308,19 @@ impl<'tcx> Code<'tcx> {
                         )?;
                         continue;
                     }
+                    if self.commit(state, *dest, value)? {
+                        continue;
+                    }
                     let fact = match value {
                         Rvalue::Use(op, _) => self.fact(state, op),
                         Rvalue::Discriminant(p) if self.slots.frame(*p) => {
                             Some(Fact::Scalar(state.variant as u128))
+                        }
+                        Rvalue::Discriminant(p) => {
+                            self.slots.get(*p).and_then(|slot| match state.known.get(&slot) {
+                                Some(Fact::Variant(tag)) => Some(Fact::Scalar(*tag)),
+                                _ => None,
+                            })
                         }
                         _ => None,
                     };
@@ -359,6 +385,12 @@ impl<'tcx> Code<'tcx> {
                 {
                     state.pending = None;
                 }
+                StatementKind::SetDiscriminant { place, .. } => {
+                    self.ordinary_use(state, at)?;
+                    if let Some(slot) = self.slots.get(**place) {
+                        state.known.remove(&slot);
+                    }
+                }
                 StatementKind::Intrinsic(..) => return Err("unsupported MIR intrinsic".into()),
                 _ => self.ordinary_use(state, at)?,
             }
@@ -367,7 +399,7 @@ impl<'tcx> Code<'tcx> {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 enum Phase {
     Run,
     Poll,
@@ -379,6 +411,7 @@ enum Phase {
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 enum Fact {
     Scalar(u128),
+    Variant(u128),
     Guard,
     Pointer,
     Original,
@@ -397,6 +430,7 @@ struct State {
     known: BTreeMap<Slot, Fact>,
     dirty: bool,
     pending: Option<bool>,
+    stage: Stage,
 }
 
 impl State {
@@ -424,6 +458,7 @@ struct Machine<'tcx> {
     code: Code<'tcx>,
     cancel: Option<Code<'tcx>>,
     suspension: Suspension,
+    forward: Option<Forward>,
     todo: VecDeque<(BasicBlock, State)>,
     seen: HashSet<(BasicBlock, State)>,
     suspended: bool,
@@ -442,6 +477,7 @@ impl<'tcx> Machine<'tcx> {
             tcx,
             code,
             cancel,
+            forward: matches!(suspension, Suspension::Forward(_)).then(Forward::default),
             suspension,
             todo: VecDeque::new(),
             seen: HashSet::new(),
@@ -470,6 +506,7 @@ impl<'tcx> Machine<'tcx> {
                 .collect(),
             dirty: false,
             pending: None,
+            stage: Stage::Entry,
         };
         self.enqueue(START_BLOCK, initial.clone());
         if asynchronous {
@@ -481,8 +518,14 @@ impl<'tcx> Machine<'tcx> {
             }
             let phase = state.phase;
             let variant = state.variant;
+            if let Some(trace) = &mut self.forward {
+                trace.enter(phase, block);
+            }
             self.step(block, state)
                 .map_err(|why| format!("{phase:?} state {variant} {block:?}: {why}"))?;
+        }
+        if let Some(trace) = &self.forward {
+            trace.finish()?;
         }
         if !matches!(self.suspension, Suspension::Rollback) && !self.discharged {
             return Err("no reachable destruction".into());
@@ -497,6 +540,9 @@ impl<'tcx> Machine<'tcx> {
     }
 
     fn enqueue(&mut self, block: BasicBlock, state: State) {
+        if let Some(trace) = &mut self.forward {
+            trace.edge(state.phase, block);
+        }
         if self.seen.insert((block, state.clone())) {
             self.todo.push_back((block, state));
         }
@@ -529,6 +575,9 @@ impl<'tcx> Machine<'tcx> {
     }
 
     fn poll_return(&mut self, mut state: State) -> Check {
+        if let Some(trace) = &mut self.forward {
+            trace.returned(&mut state)?;
+        }
         match state.pending.take() {
             Some(false) if state.variant == CoroutineArgs::RETURNED => {
                 return self.exit(&state, Exit::Ready);
@@ -551,7 +600,7 @@ impl<'tcx> Machine<'tcx> {
             Suspension::Rollback if state.dirty => {
                 return Err("rollback not established at suspension".into());
             }
-            Suspension::Held if state.guards().next().is_none() => {
+            Suspension::Held | Suspension::Forward(_) if state.guards().next().is_none() => {
                 return Err("dropped before suspension".into());
             }
             Suspension::Released if state.guards().next().is_some() => {
@@ -590,11 +639,22 @@ impl<'tcx> Machine<'tcx> {
         if let Some(slot) = dropped.and_then(|p| code.slots.get(p))
             && state.guard(slot)
         {
+            if self.forward.is_some() {
+                let cleanup = data.is_cleanup || state.phase == Phase::Cancel;
+                if cleanup == (state.stage == Stage::Committed) {
+                    return Err("expected commit only on normal guard destruction".into());
+                }
+            }
             state.known.remove(&slot);
             // Count entry to the destructor even if the destructor itself panics.
             self.discharged = true;
         } else {
             code.ordinary_use(&state, at)?;
+            if state.stage == Stage::Committed
+                && matches!(term, TerminatorKind::Assert { .. } | TerminatorKind::Drop { .. })
+            {
+                return Err("fallible action after guard commit".into());
+            }
         }
         match term {
             TerminatorKind::Goto { target } => self.enqueue(*target, state),
@@ -607,9 +667,20 @@ impl<'tcx> Machine<'tcx> {
                     }
                 }
             }
-            TerminatorKind::Call { destination, target, unwind, .. } => {
+            TerminatorKind::Call { func, destination, target, unwind, .. } => {
                 if let Some(slot) = code.slots.get(*destination) {
                     state.known.remove(&slot);
+                }
+                if let Some(trace) = &mut self.forward {
+                    let bb = target.ok_or("call without a return edge")?;
+                    if let Some(outcomes) =
+                        trace.call(self.tcx, code, block, &state, func, *destination)?
+                    {
+                        for success in outcomes {
+                            self.enqueue(bb, success);
+                        }
+                        return self.unwind(*unwind, state);
+                    }
                 }
                 if let Some(bb) = target {
                     // An unwinding constructor has not returned a guard.
@@ -632,6 +703,9 @@ impl<'tcx> Machine<'tcx> {
             TerminatorKind::Return if state.phase == Phase::Poll => return self.poll_return(state),
             TerminatorKind::Return => return self.exit(&state, Exit::Return),
             TerminatorKind::UnwindResume => return self.exit(&state, Exit::Unwind),
+            TerminatorKind::Unreachable if self.forward.is_some() => {
+                return Err("unmapped unreachable path in forwarding poll".into());
+            }
             TerminatorKind::UnwindTerminate(_) | TerminatorKind::Unreachable => {}
             _ => return Err("unsupported MIR terminator".into()),
         }
@@ -741,5 +815,12 @@ pub(super) fn check<'tcx>(tcx: TyCtxt<'tcx>, id: DefId, request: &Request) -> Ch
             drop.watch(tcx, name)?;
         }
     }
-    Machine::new(tcx, code, cancel, request.suspension).run(owner)
+    if let Suspension::Forward(name) = &request.suspension {
+        let drop = cancel.as_mut().ok_or("forward requires an async function")?;
+        let local = arg.ok_or("forward requires a guard argument")?;
+        let field = forward::marker(tcx, body.local_decls[local].ty, name)?;
+        code.marker = Some(field);
+        drop.marker = Some(field);
+    }
+    Machine::new(tcx, code, cancel, request.suspension.clone()).run(owner)
 }

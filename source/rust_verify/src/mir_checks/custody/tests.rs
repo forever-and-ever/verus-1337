@@ -15,6 +15,12 @@ impl rustc_driver::Callbacks for MutationTest {
             input: r#"
                 pub struct Ticket(pub u8);
                 impl Drop for Ticket { fn drop(&mut self) {} }
+                pub struct Writer { pub committed: bool }
+                impl Drop for Writer { fn drop(&mut self) {} }
+                pub async fn write<F: std::future::Future<Output = ()>>(mut w: Writer, io: F) {
+                    io.await;
+                    w.committed = true;
+                }
                 pub async fn run(t: Ticket) {
                     std::future::pending::<()>().await;
                     let _moved = t;
@@ -53,6 +59,45 @@ impl rustc_driver::Callbacks for MutationTest {
         assert!(cancel.contains("Cancel state 3") && cancel.contains("still owns"), "{cancel}");
         let panic = check(Some(Phase::Poll)).unwrap_err();
         assert!(panic.contains("at unwind"), "{panic}");
+
+        // A lost repoll still keeps custody of the guard and returns a
+        // well-formed Pending. Only the mapping to the child poll is broken.
+        let factory = tcx.optimized_mir(super::super::resolve(tcx, "write"));
+        let (mut poll, mut drop, owner) =
+            coroutine(tcx, factory, Some(Local::from_usize(1))).unwrap();
+        let body = tcx.arena.alloc(poll.body.clone());
+        let pending = body
+            .basic_blocks
+            .iter_enumerated()
+            .find_map(|(bb, data)| {
+                data.statements.iter().find_map(|stmt| match &stmt.kind {
+                    StatementKind::SetDiscriminant { place, variant_index }
+                        if poll.slots.frame(**place)
+                            && variant_index.index() == CoroutineArgs::RESERVED_VARIANTS =>
+                    {
+                        Some(bb)
+                    }
+                    _ => None,
+                })
+            })
+            .unwrap();
+        let TerminatorKind::SwitchInt { targets, .. } =
+            &mut body.basic_blocks_mut()[START_BLOCK].terminator_mut().kind
+        else {
+            panic!("missing poll dispatch");
+        };
+        let suspension = targets
+            .iter()
+            .position(|(value, _)| value == CoroutineArgs::RESERVED_VARIANTS as u128)
+            .unwrap();
+        targets.all_targets_mut()[suspension] = pending;
+        poll.body = body;
+        poll.marker = Some(0);
+        drop.marker = Some(0);
+        let mode = Suspension::Forward("committed".into());
+        let lost = Machine::new(tcx, poll, Some(drop), mode).run(owner).unwrap_err();
+        assert!(lost.contains("Poll state 3") && lost.contains("does not forward"), "{lost}");
+
         self.0 = true;
         Compilation::Stop
     }

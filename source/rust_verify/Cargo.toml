@@ -18,6 +18,7 @@ indicatif = { workspace = true }
 internals_interface = { workspace = true }
 num-bigint = { workspace = true }
 num-format = { workspace = true }
+petgraph = { workspace = true }
 regex = { workspace = true }
 rustc-dep-info = { workspace = true }
 rustc_mir_build_verus = { workspace = true }

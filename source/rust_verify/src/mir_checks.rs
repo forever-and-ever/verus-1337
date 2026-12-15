@@ -20,7 +20,12 @@ pub struct Checks {
     /// guard acquisitions. Optionally require held or released on every Pending.
     /// With ARG=rollback, check that an async &mut scalar retains its original
     /// value at Pending, cancellation and unwind. Only Ready may commit.
-    #[arg(long, value_name = "PATH@{ARG|+TYPE}[=held|released] | PATH@ARG=rollback")]
+    /// ARG=forward:FIELD requires a single forwarded child poll and a true
+    /// guard field write on Ready only. The caller supplies an uncommitted guard.
+    #[arg(
+        long,
+        value_name = "PATH@{ARG|+TYPE}[=held|released] | PATH@ARG={rollback|forward:FIELD}"
+    )]
     check_custody: Vec<custody::Request>,
 
     /// Also check the root crate with Rust's ordinary macro erasure, before compiling.

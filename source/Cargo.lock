@@ -2342,6 +2342,7 @@ dependencies = [
  "internals_interface",
  "num-bigint 0.5.1",
  "num-format",
+ "petgraph 0.6.5",
  "regex",
  "rust_verify_test_macros",
  "rustc-dep-info",
