@@ -1,6 +1,5 @@
 #![allow(unused)]
 
-use std::ffi::OsStr;
 use std::process::Command;
 
 /// Finds the path for the line_count binary
@@ -24,7 +23,7 @@ pub fn vstd_path() -> std::path::PathBuf {
 /// Finds the path to `examples`, based on relative location to `line_count`'s Cargo.toml
 pub fn examples_path() -> std::path::PathBuf {
     let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
-    std::path::Path::new(&manifest_dir).join("../../vstd")
+    std::path::Path::new(&manifest_dir).join("../../../examples")
 }
 
 /// Finds the path to `test_cases`, based on relative location to `line_count`'s Cargo.toml
@@ -33,18 +32,14 @@ pub fn test_cases_path() -> std::path::PathBuf {
     std::path::Path::new(&manifest_dir).join("./test_cases")
 }
 
-/// Run line_count on a particular path
-/// Returns the String of the output
-///
-/// Only returns Err if the command itself failed
-pub fn run_line_count<P: AsRef<std::path::Path>>(path: P) -> Result<String, std::io::Error> {
-    let line_count_path = &line_count_path();
-
-    let path = path.as_ref();
-
-    let mut cmd = Command::new(line_count_path);
-    cmd.arg(path);
-    eprintln!("cmd: {cmd:?}");
-    let output = cmd.output()?;
-    Ok(String::from_utf8(output.stdout).expect("line count returned non-utf8"))
+pub fn run_line_count(path: impl AsRef<std::path::Path>) -> std::io::Result<String> {
+    let output = Command::new(line_count_path()).arg(path.as_ref()).output()?;
+    if !output.status.success() {
+        return Err(std::io::Error::other(format!(
+            "line_count exited with {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        )));
+    }
+    String::from_utf8(output.stdout).map_err(std::io::Error::other)
 }
