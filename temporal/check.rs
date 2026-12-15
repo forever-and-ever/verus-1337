@@ -77,6 +77,8 @@ pub fn validate<T, M: Monitor<T>>(
             states@, entry as nat, trigger_at as nat),
         ok ==> violates(m.init(), m.next(), m.request(), m.goal(), m.fair(),
             unroll(states@, entry as nat)),
+        ok ==> forall|i: nat| trigger_at <= i ==>
+            !(m.goal())(#[trigger] unroll(states@, entry as nat).suffix(i).head()),
 {
     if states.len() < 2 || trigger_at > entry || entry >= states.len() - 1 {
         return false;

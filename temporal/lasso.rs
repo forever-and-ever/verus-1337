@@ -197,6 +197,9 @@ pub proof fn certify<T>(
     ensures
         #![verifier::proof_note("A closed finite trace witnesses infinite weakly fair starvation")]
         violates(init, next, request, goal, fair, unroll(states, loop_start)),
+        request(unroll(states, loop_start).suffix(trigger_at).head()),
+        forall|i: nat| trigger_at <= i ==>
+            !goal(#[trigger] unroll(states, loop_start).suffix(i).head()),
         exists|ex: Execution<T>| #[trigger] violates(init, next, request, goal, fair, ex),
 {
     realize(init, next, fair, states, loop_start);
@@ -205,11 +208,14 @@ pub proof fn certify<T>(
     let stuck = ex.suffix(trigger_at);
     assert(slot(trigger_at, loop_start, end) == trigger_at);
     assert(lift_state(request).satisfied_by(stuck));
-    assert forall|i: nat| !#[trigger] lift_state(goal).satisfied_by(stuck.suffix(i)) by {
-        successor(trigger_at + i, loop_start, end);
-        let k = slot(trigger_at + i, loop_start, end);
+    assert forall|i: nat| trigger_at <= i implies !goal(#[trigger] ex.suffix(i).head()) by {
+        successor(i, loop_start, end);
+        let k = slot(i, loop_start, end);
         assert(trigger_at <= k < end);
         assert(!goal(states[k as int]));
+    }
+    assert forall|i: nat| !#[trigger] lift_state(goal).satisfied_by(stuck.suffix(i)) by {
+        assert(!goal(ex.suffix(trigger_at + i).head()));
     }
     assert(!lift_state(request).implies(eventually(lift_state(goal))).satisfied_by(stuck));
     assert(violates(init, next, request, goal, fair, ex));
